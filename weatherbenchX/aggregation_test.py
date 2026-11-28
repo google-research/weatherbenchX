@@ -360,6 +360,43 @@ class AggregationTest(absltest.TestCase):
          roundtripped.sum_weights),
     )
 
+  def test_boolean_statistics_aggregate_as_fractions(self):
+    stat = xr.DataArray(
+        [True, True, False, False],
+        dims=['latitude'],
+        coords={'latitude': [-30.0, -10.0, 10.0, 30.0]},
+    )
+    for weigh_by in ([], [weighting.GridAreaWeighting()]):
+      with self.subTest(weigh_by=weigh_by):
+        aggregator = aggregation.Aggregator(
+            reduce_dims=['latitude'], weigh_by=weigh_by
+        )
+        state = aggregator.aggregate_stat_var(stat)
+        self.assertAlmostEqual(float(state.mean_statistics()), 0.5)
+        self.assertAlmostEqual(float(state.sum_weights), 4.0)
+
+  def test_masked_boolean_statistics_count_only_valid_points(self):
+    stat = xr.DataArray(
+        [True, True, False, False],
+        dims=['x'],
+        coords={'mask': ('x', [True, False, True, True])},
+    )
+    aggregator = aggregation.Aggregator(reduce_dims=['x'], masked=True)
+    state = aggregator.aggregate_stat_var(stat)
+    self.assertEqual(float(state.sum_weighted_statistics), 1.0)
+    self.assertEqual(float(state.sum_weights), 3.0)
+    self.assertAlmostEqual(float(state.mean_statistics()), 1 / 3)
+
+  def test_boolean_statistics_across_chunks(self):
+    aggregator = aggregation.Aggregator(reduce_dims=['x'])
+    first = aggregator.aggregate_stat_var(xr.DataArray([True], dims=['x']))
+    second = aggregator.aggregate_stat_var(
+        xr.DataArray([False, False, False], dims=['x'])
+    )
+    state = first + second
+    self.assertEqual(float(state.sum_weights), 4.0)
+    self.assertAlmostEqual(float(state.mean_statistics()), 0.25)
+
   def test_float32_dtype_preserved(self):
     predictions, targets = self._get_test_data()
     predictions = predictions.astype('float32')
