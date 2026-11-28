@@ -252,6 +252,16 @@ class ComputeStatisticsAggregateAndPrepareForCombine(beam.DoFn):
             aggregation_state = aggregator.aggregate_stat_var(stat)
             if aggregation_state is None:
               continue
+            # Side inputs (such as land/sea masks) may introduce lazy arrays
+            # even when predictions and targets are already materialized.
+            # Realize the reduced arrays here, before Beam combines chunks,
+            # to avoid accumulating an ever-growing computation graph.
+            aggregation_state.sum_weighted_statistics = (
+                aggregation_state.sum_weighted_statistics.compute()
+            )
+            aggregation_state.sum_weights = (
+                aggregation_state.sum_weights.compute()
+            )
             beam.metrics.Metrics.distribution(
                 'ComputeStatistics',
                 f'agg_{agg_name}_{var_name}_{short_stat_name}'
