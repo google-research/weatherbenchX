@@ -1336,6 +1336,46 @@ class Tile(InputTransform):
     )
 
 
+class ArgmaxOneHot(InputTransform):
+  """Converts values along `dim` to a float32 one-hot argmax.
+
+  Selects the index of the maximum value along `dim` (breaking ties in favor of
+  the first maximum, matching `xarray.DataArray.argmax`) and encodes it as a
+  `float32` one-hot array with the same coordinates as the input. Slices
+  containing any NaN along `dim` are set to NaN across all classes.
+  """
+
+  def __init__(
+      self,
+      which: str,
+      dim: str,
+  ):
+    """Init.
+
+    Args:
+      which: Which input to apply the wrapper to. Must be one of 'predictions',
+        'targets', or 'both'.
+      dim: Name of the class dimension along which to take the argmax.
+    """
+    super().__init__(which)
+    self._dim = dim
+
+  @property
+  def unique_name_suffix(self) -> str:
+    return f'ArgmaxOneHot_{self._dim}'
+
+  def transform_fn(self, da: xr.DataArray) -> xr.DataArray:
+    valid = da.notnull().all(dim=self._dim)
+    max_idx = da.argmax(dim=self._dim, skipna=False)
+    idx = xr.DataArray(
+        np.arange(da.sizes[self._dim]),
+        dims=[self._dim],
+        coords={self._dim: da.coords[self._dim]},
+    )
+    one_hot = (idx == max_idx).astype(np.float32)
+    return one_hot.where(valid, np.float32(np.nan))
+
+
 class WrappedStatistic(base.Statistic):
   """Wraps a statistic with an input transform.
 
