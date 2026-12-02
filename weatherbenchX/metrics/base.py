@@ -115,6 +115,19 @@ class Statistic(Metric):
   typically be the time dimensions (if chunking is done in time) and/or the
   spatial/observation dimensions (if these are needed for binning or weighting).
   Other dimensions can be reduced.
+
+  A note on mask propagation:
+
+  Predictions and targets received by the `compute` method may have a special
+  boolean 'mask' coordinate indicating which locations are valid, along some
+  subset of their dimensions. This coordinate will be consistent between
+  predictions and targets if present at all. Where present, it is the
+  responsibility of the statistic to ensure that this mask is propagated
+  correctly onto its return value, as it will be used during aggregation of the
+  statistic. In many simple cases xarray's automatic coordinate propagation will
+  be sufficient, but if your computation involves interactions between multiple
+  values that may be masked differently, then you may need to manually compute
+  an appropriate mask coordinate for the output.
   """
 
   @property
@@ -249,90 +262,50 @@ class PerVariableMetric(Metric):
 NoOpMetric = lambda statistic: statistic
 
 
+# Backwards-compatibility wrappers for helpers moved to
+# weatherbenchX.metrics.computation.
 def generate_unique_statistics_for_all_metrics(
     metrics: Mapping[str, Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
+    allow_prediction_mask: bool = True,
 ) -> Iterator[tuple[str, Mapping[Hashable, xr.DataArray]]]:
-  """Like compute_unique_statistics_for_all_metrics, but yields k/v pairs."""
-  unique_statistics = {}
-  for m in metrics.values():
-    for _, stat in m.statistics.items():
-      unique_statistics[stat.unique_name] = stat
-  for k, stat in unique_statistics.items():
-    try:
-      yield k, stat.compute(predictions, targets)
-    except Exception as e:
-      raise ValueError(
-          'Failed to compute statistic'
-          f' {k}={stat} from:\n{predictions=}\n{targets=}'
-      ) from e
+  from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
+
+  return computation.generate_unique_statistics_for_all_metrics(
+      metrics, predictions, targets, allow_prediction_mask
+  )
 
 
 def compute_unique_statistics_for_all_metrics(
     metrics: Mapping[str, Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
+    allow_prediction_mask: bool = True,
 ) -> Mapping[str, Mapping[Hashable, xr.DataArray]]:
-  """Computes unique statistics for all metrics.
+  from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
 
-  Args:
-    metrics: Dictionary of metrics instances.
-    predictions: Xarray Dataset or dictionary of DataArrays.
-    targets: Xarray Dataset or dictionary of DataArrays.
-
-  Returns:
-    statistic_values: Unique statistics computed for each input element. If
-      inputs are Datasets, returns a dict of statistic_name to statistic
-      Dataset; if inputs are dictionaries, returns a nested dictionary of
-      statistic_name to variable to statistic DataArrays.
-  """
-  return {k: stat for k, stat in generate_unique_statistics_for_all_metrics(
-      metrics, predictions, targets)}
+  return computation.compute_unique_statistics_for_all_metrics(
+      metrics, predictions, targets, allow_prediction_mask
+  )
 
 
 def compute_metric_from_statistics(
     metric: Metric,
     statistic_values: Mapping[str, Mapping[Hashable, xr.DataArray]],
 ) -> Mapping[Hashable, xr.DataArray]:
-  """Computes values of a metric from mean statistics keyed by .unique_name.
+  from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
 
-  This handles re-keying the statistics by the internal names used by the
-  `metric`.
-
-  Args:
-    metric: A Metric.
-    statistic_values: Values of statistics keyed by their .unique_name,
-      for example as returned by compute_unique_statistics_for_all_metrics.
-
-  Returns:
-    The resulting values of the `metric`.
-  """
-  # Rename statistics from unique to internal names.
-  statistic_values = {
-      k: statistic_values[v.unique_name] for k, v in metric.statistics.items()
-  }
-  return metric.values_from_mean_statistics(statistic_values)
+  return computation.compute_metric_from_statistics(metric, statistic_values)
 
 
 def compute_metrics_from_statistics(
     metrics: Mapping[str, Metric],
     statistic_values: Mapping[str, Mapping[Hashable, xr.DataArray]],
 ) -> Mapping[str, Mapping[Hashable, xr.DataArray]]:
-  """Computes multiple metrics from mean statistics keyed by .unique_name.
+  from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
 
-  Args:
-    metrics: A mapping of multiple `Metric`s.
-    statistic_values: Values of statistics keyed by their .unique_name,
-      for example as returned by compute_unique_statistics_for_all_metrics.
-
-  Returns:
-    The resulting values of the `metrics`.
-  """
-  return {
-      metric_name: compute_metric_from_statistics(metric, statistic_values)
-      for metric_name, metric in metrics.items()
-  }
+  return computation.compute_metrics_from_statistics(metrics, statistic_values)
 
 
 class PerVariableStatisticWithClimatology(Statistic):
