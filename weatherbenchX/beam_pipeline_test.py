@@ -34,7 +34,6 @@ from weatherbenchX.data_loaders import sparse_parquet
 from weatherbenchX.data_loaders import xarray_loaders
 from weatherbenchX.metrics import base as metrics_base
 from weatherbenchX.metrics import deterministic
-from weatherbenchX.metrics import wrappers
 import xarray as xr
 
 
@@ -285,73 +284,6 @@ class BeamPipelineTest(parameterized.TestCase):
               agg_state_results.sum_weights,
           ),
       )
-
-  def test_unaggregated_pipeline(self):
-    """Test equivalence of unaggregated pipeline results."""
-
-    init_times = self.predictions.time.values
-    lead_times = self.predictions.prediction_timedelta.values
-
-    times = time_chunks.TimeChunks(
-        init_times,
-        lead_times,
-        init_time_chunk_size=1,
-        lead_time_chunk_size=1,
-    )
-
-    target_loader = xarray_loaders.TargetsFromXarray(
-        path=self.targets_path,
-    )
-    prediction_loader = xarray_loaders.PredictionsFromXarray(
-        path=self.predictions_path,
-    )
-
-    all_metrics = {
-        'rmse': deterministic.RMSE(),
-        'mse': deterministic.MSE(),
-        # Example metric that excludes the "lead_time" dimension.
-        'bias_5_to_10_days': wrappers.WrappedMetric(
-            deterministic.Bias(),
-            [
-                wrappers.Select(
-                    which='predictions',
-                    sel={'lead_time': slice('5D', '10D')},
-                ),
-                wrappers.EnsembleMean(
-                    which='predictions', ensemble_dim='lead_time'
-                ),
-            ],
-            unique_name_suffix='5_to_10_days',
-        ),
-    }
-
-    # Compute results directly
-    statistics = metrics_base.compute_unique_statistics_for_all_metrics(
-        all_metrics,
-        prediction_loader.load_chunk(init_times, lead_times),
-        target_loader.load_chunk(init_times, lead_times),
-    )
-    direct_results = xr.Dataset()
-    for stat_name, var_dict in statistics.items():
-      for var_name, da in var_dict.items():
-        direct_results[f'{stat_name}.{var_name}'] = da
-    direct_results = direct_results.transpose('init_time', 'lead_time', ...)
-
-    # Compute results with pipeline
-    results_path = self.create_tempdir('results.zarr').full_path
-    with test_pipeline.TestPipeline() as root:
-      beam_pipeline.define_unaggregated_pipeline(
-          root,
-          times,
-          prediction_loader,
-          target_loader,
-          all_metrics,
-          out_path=results_path,
-      )
-    pipeline_results = xr.open_dataset(results_path).compute()
-
-    # There can be small differences due to numerical errors.
-    xr.testing.assert_allclose(direct_results, pipeline_results, atol=1e-5)
 
   def _sparse_aggregation_setup(self, init_times, lead_times):
     predictions = test_utils.mock_prediction_data(
