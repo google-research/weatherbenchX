@@ -14,6 +14,7 @@
 """Defines the beam pipeline for evaluation."""
 
 from collections.abc import Hashable
+import copy
 import dataclasses
 import os
 import time
@@ -22,6 +23,7 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Never, O
 
 from absl import logging
 import apache_beam as beam
+import dask.array
 import numpy as np
 from weatherbenchX import aggregation
 from weatherbenchX import beam_utils
@@ -189,6 +191,7 @@ class ComputeStatisticsAggregateAndPrepareForCombine(beam.DoFn):
       self,
       metrics: Mapping[str, metrics_base.Metric],
       aggregator: aggregation.Aggregator | Mapping[str, aggregation.Aggregator],
+      require_time_offsets: bool = False,
       allow_prediction_mask: bool = True,
   ):
     self.metrics = metrics
@@ -197,6 +200,7 @@ class ComputeStatisticsAggregateAndPrepareForCombine(beam.DoFn):
       self._aggregators = {None: aggregator}
     else:
       self._aggregators = aggregator  # pyrefly: ignore[bad-assignment]
+    self._require_time_offsets = require_time_offsets
 
   def process(
       self,
@@ -271,6 +275,20 @@ class ComputeStatisticsAggregateAndPrepareForCombine(beam.DoFn):
               lead_time_offset = time_chunk_offsets.lead_time
             else:
               lead_time_offset = None
+            if self._require_time_offsets and (
+                (
+                    time_chunk_offsets.init_time is not None
+                    and init_time_offset is None
+                )
+                or (
+                    time_chunk_offsets.lead_time is not None
+                    and lead_time_offset is None
+                )
+            ):
+              raise ValueError(
+                  'Cannot skip CombinePerKey when an aggregation state drops a'
+                  ' chunked time dimension.'
+              )
             aggregation_key = _AggregationKey(
                 type='sum_weighted_statistics',
                 statistic_name=stat_name,
@@ -486,9 +504,11 @@ def write_dataset(
   Args:
     ds: The dataset to write.
     target_path: The path to write the dataset to.
-    zarr_chunks: Optional chunking specification for Zarr output files.
-    drop_attrs: Whether to remove attributes that may have been propagated from
-      the targets or predictions.
+    zarr_chunks: Optional on-disk Zarr storage chunking specification for Zarr
+      output files (overriding the in-memory `eval_chunks` derived from `times`;
+      triggers `xbeam.Rechunk` when different from `eval_chunks`).
+    drop_attrs: If True, drop all dataset and variable attributes before
+      writing.
     attrs: Optional dataset-level attributes to attach before writing (applied
       after dropping existing attributes if `drop_attrs` is True).
 
@@ -586,10 +606,6 @@ def _get_template_metrics_dataset(
 ) -> xr.Dataset:
   """Computes metrics for first chunk to create a template dataset."""
   logging.info('Building metrics template with data from first chunk')
-  # TODO(tomandersson, matthjw): This requires computing the first chunk
-  # on the controller. If this causes controller memory issues that aren't
-  # easily resolved by upsizing the controller, consider getting xbeam to
-  # automatically infer the template.
   predictions_chunk, targets_chunk = _load_first_chunk(
       predictions_loader,
       targets_loader,
@@ -627,6 +643,146 @@ def _drop_non_template_coords(
     )
     chunk_ds = chunk_ds.drop_vars(extra_coords, errors='ignore')
   return key, chunk_ds
+
+
+def _compute_eval_and_storage_chunks(
+    template: xr.Dataset,
+    times: time_chunks.TimeChunks,
+    zarr_chunks: Mapping[str, int] | None,
+) -> tuple[dict[str, int], dict[str, int]]:
+  """Computes evaluation and Zarr storage chunk dictionaries for template dims.
+
+  `eval_chunks` dictate the shape of data a single Beam worker holds in memory
+  (driven by `times`). `storage_chunks` determine the physical tiling of the
+  output Zarr store on the filesystem (defaulting to `eval_chunks` overridden
+  by `zarr_chunks`). For `WriteMetricsChunksToZarr` and
+  `WriteAggregationStateChunksToZarr`, `zarr_chunks` cannot override
+  `init_time` or `lead_time` sizes to differ from `times`, so worker-side
+  template creation bypasses `xbeam.Rechunk` (and `_chunk_template_for_zarr`
+  ignores unknown dimension keys in `zarr_chunks`).
+
+  Args:
+    template: Expanded template dataset whose dimensions determine chunk keys.
+    times: TimeChunks defining the in-memory evaluation chunk sizes.
+    zarr_chunks: Optional caller overrides for on-disk Zarr storage chunks.
+
+  Returns:
+    A tuple of two dictionaries `(eval_chunks, storage_chunks)`, each mapping
+    dimension names to chunk sizes.
+  """
+  dim_sizes = typing.cast(Mapping[str, int], template.sizes)
+  eval_chunks = {}
+  for dim, size in dim_sizes.items():
+    if dim == 'init_time':
+      eval_chunks[dim] = times.init_time_chunk_size or -1
+    elif dim == 'lead_time':
+      eval_chunks[dim] = times.lead_time_chunk_size or -1
+    else:
+      eval_chunks[dim] = size
+  storage_chunks = eval_chunks.copy()
+  if zarr_chunks:
+    storage_chunks.update(zarr_chunks)
+  return eval_chunks, storage_chunks
+
+
+def _validate_zarr_chunks_time_dims(
+    zarr_chunks: Mapping[str, int] | None,
+    times: time_chunks.TimeChunks,
+) -> None:
+  """Raises ValueError if `zarr_chunks` overrides `init_time` or `lead_time`."""
+  if not zarr_chunks:
+    return
+  default_time_chunks = {
+      'init_time': times.init_time_chunk_size or -1,
+      'lead_time': times.lead_time_chunk_size or -1,
+  }
+  for dim, default_val in default_time_chunks.items():
+    if dim in zarr_chunks and zarr_chunks[dim] != default_val:
+      raise ValueError(
+          f'zarr_chunks[{dim!r}]={zarr_chunks[dim]} does not match'
+          f' TimeChunks {dim} chunk size ({default_val}). Configure'
+          ' TimeChunks(init_time_chunk_size=..., lead_time_chunk_size=...)'
+          ' directly instead.'
+      )
+
+
+# Cap AggregationState spatial chunks at ~0.25-deg global grid size
+# (721 x 1440 = 1,038,240 elements) to bound per-chunk Zarr write memory.
+_MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK = 1_040_000
+
+
+def _compute_agg_state_storage_chunks(
+    template: xr.Dataset,
+    times: time_chunks.TimeChunks,
+    zarr_chunks: Mapping[str, int] | None,
+) -> dict[str, int]:
+  """Computes AggregationState Zarr storage chunks, capping fine-grid lat.
+
+  Args:
+    template: Expanded AggregationState template dataset.
+    times: TimeChunks defining the in-memory evaluation chunk sizes.
+    zarr_chunks: Optional caller overrides for on-disk Zarr storage chunks.
+
+  Returns:
+    Dictionary mapping dimension names to on-disk Zarr chunk sizes.
+  """
+  dim_sizes = typing.cast(Mapping[str, int], template.sizes)
+  _, storage_chunks = _compute_eval_and_storage_chunks(
+      template, times, zarr_chunks
+  )
+  lat_dim = next((d for d in ('latitude', 'lat') if d in dim_sizes), None)
+  lon_dim = next((d for d in ('longitude', 'lon') if d in dim_sizes), None)
+  if lat_dim is not None and lon_dim is not None:
+    lon_chunk = storage_chunks.get(lon_dim, dim_sizes[lon_dim])
+    if lon_chunk == -1:
+      lon_chunk = dim_sizes[lon_dim]
+    if (
+        (zarr_chunks is None or lat_dim not in zarr_chunks)
+        and storage_chunks.get(lat_dim) == dim_sizes[lat_dim]
+        and dim_sizes[lat_dim] * lon_chunk
+        > _MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK
+    ):
+      storage_chunks[lat_dim] = max(
+          1, _MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK // max(1, lon_chunk)
+      )
+  return storage_chunks
+
+
+def _chunk_template_for_zarr(
+    template: xr.Dataset,
+    storage_chunks: Mapping[str, int],
+) -> xr.Dataset:
+  """Chunks lazy Dask variables in `template` according to `storage_chunks`.
+
+  Args:
+    template: Lazy template dataset to assign on-disk Zarr chunk metadata to.
+    storage_chunks: Mapping from dimension name to Zarr chunk size (`-1` means
+      full dimension size).
+
+  Returns:
+    Copy of `template` with chunked variables matching `storage_chunks`.
+  """
+  dim_sizes = typing.cast(Mapping[str, int], template.sizes)
+  resolved = {
+      dim: c if c != -1 else dim_sizes[dim]
+      for dim, c in storage_chunks.items()
+      if dim in dim_sizes
+  }
+  out = template.copy()
+  for k, v in template.variables.items():
+    if v.chunks is not None and any(str(d) in resolved for d in v.dims):
+      var_chunks = tuple(
+          resolved[str(d)] if str(d) in resolved else dim_sizes[str(d)]
+          for d in v.dims
+      )
+      # Below we use dask.array.zeros instead of out[k].chunk(var_chunks), to
+      # prevent creating O(100k) Python objects per variable for the Dask
+      # task graphs over all dimensions (init times, lead times, etc.) which
+      # would bloat AsSingleton pickling across workers. It is fine to use
+      # zeros, because the actual values of the template are not used, only its
+      # metadata.
+      out[k].data = dask.array.zeros(v.shape, chunks=var_chunks, dtype=v.dtype)
+  return out
 
 
 class WriteMetricsChunksToZarr(beam.PTransform):
@@ -704,62 +860,78 @@ class WriteMetricsChunksToZarr(beam.PTransform):
             'Output path with chunk_metrics_by_lead_time must end with .zarr,'
             f' got {target_path}'
         )
-
-      template = _get_template_metrics_dataset(
-          self.metrics,
-          self.predictions_loader,
-          self.targets_loader,
-          self.times,
-          agg,
-          setup_fn=self.setup_fn,
-          ignore_missing_variables=self.ignore_missing_variables,
-          allow_prediction_mask=self.allow_prediction_mask,
-      )
-
-      if self.attrs:
-        template = template.assign_attrs(self.attrs)
-
-      dim_sizes = typing.cast(Mapping[str, int], template.sizes)
-      if 'lead_time' not in dim_sizes:
+      if 'lead_time' in agg.reduce_dims:
         raise ValueError(
             'Cannot use chunk_metrics_by_lead_time=True when lead_time is not a'
             ' dimension in the output (e.g. it was reduced).'
         )
 
-      in_chunks = {}
-      for dim, size in dim_sizes.items():
-        if dim == 'init_time':
-          in_chunks[dim] = self.times.init_time_chunk_size or -1
-        elif dim == 'lead_time':
-          in_chunks[dim] = self.times.lead_time_chunk_size or -1
-        else:
-          in_chunks[dim] = size
-      out_chunks = in_chunks.copy()
-      if self.zarr_chunks:
-        out_chunks.update(self.zarr_chunks)
-
-      template_coords = frozenset(template.coords)
+      _validate_zarr_chunks_time_dims(self.zarr_chunks, self.times)
       label_suffix = f'_{agg_name}' if agg_name else ''
-      res = (
+
+      # Build the template lazily on a Beam worker via AsSingleton so the
+      # pipeline controller does not need to load a large ensemble chunk.
+      def _build_worker_metrics_template(
+          _,
+          metrics=self.metrics,
+          predictions_loader=self.predictions_loader,
+          targets_loader=self.targets_loader,
+          times=self.times,
+          agg=agg,
+          setup_fn=self.setup_fn,
+          ignore_missing_variables=self.ignore_missing_variables,
+          zarr_chunks=self.zarr_chunks,
+          attrs=self.attrs,
+          allow_prediction_mask=self.allow_prediction_mask,
+      ) -> xr.Dataset:
+        template = _get_template_metrics_dataset(
+            metrics,
+            predictions_loader,
+            targets_loader,
+            times,
+            agg,
+            setup_fn=setup_fn,
+            ignore_missing_variables=ignore_missing_variables,
+            allow_prediction_mask=allow_prediction_mask,
+        )
+        if 'lead_time' not in template.sizes:
+          raise ValueError(
+              'Cannot use chunk_metrics_by_lead_time=True when lead_time is'
+              ' not a dimension in the output (e.g. it was reduced).'
+          )
+        if attrs:
+          template = template.assign_attrs(attrs)
+        _, storage_chunks = _compute_eval_and_storage_chunks(
+            template, times, zarr_chunks
+        )
+        return _chunk_template_for_zarr(template, storage_chunks)
+
+      template_pcoll = (
+          pcoll.pipeline
+          | f'CreateMetricsTemplateSeed{label_suffix}' >> beam.Create([None])
+          | f'BuildMetricsTemplate{label_suffix}'
+          >> beam.Map(_build_worker_metrics_template)
+      )
+      template_singleton = beam.pvalue.AsSingleton(template_pcoll)
+      template_coords_singleton = beam.pvalue.AsSingleton(
+          template_pcoll
+          | f'ExtractMetricsTemplateCoords{label_suffix}'
+          >> beam.Map(lambda t: frozenset(t.coords))
+      )
+      chunk_pcoll = (
           partitioned_pcoll
           | f'ExtractChunk{label_suffix}'
           >> beam.Map(
-              lambda x, coords=template_coords: _drop_non_template_coords(
-                  x[1], coords
-              )
+              lambda x, coords: _drop_non_template_coords(x[1], coords),
+              coords=template_coords_singleton,
           )
-          | f'Rechunk{label_suffix}'
-          >> xbeam.Rechunk(
-              dim_sizes=dim_sizes,
-              source_chunks=in_chunks,
-              target_chunks=out_chunks,
-              itemsize=4,
-          )
+      )
+      res = (
+          chunk_pcoll
           | f'WriteMetricsToZarr{label_suffix}'
           >> xbeam.ChunksToZarr(
               target_path,
-              template=template,
-              zarr_chunks=out_chunks,
+              template=template_singleton,
           )
       )
       results.append(res)
@@ -768,9 +940,11 @@ class WriteMetricsChunksToZarr(beam.PTransform):
 
 def _format_aggregation_state_chunk(
     element: tuple[_AggregationKey, xr.DataArray],
-    coords_to_keep: frozenset[Hashable],
+    coords_to_keep: frozenset[Hashable] | xr.Dataset,
 ) -> tuple[xbeam.Key, xr.Dataset]:
   """Formats a single (_AggregationKey, DataArray) pair into an xarray-beam chunk."""
+  if isinstance(coords_to_keep, xr.Dataset):
+    coords_to_keep = frozenset(coords_to_keep.coords)
   key, da = element
   var_name = f'{key.statistic_name}#{key.variable_name}#{key.type}'
   var_ds = xr.Dataset({var_name: da})
@@ -872,60 +1046,68 @@ class WriteAggregationStateChunksToZarr(beam.PTransform):
           f' output, got {target_path}'
       )
 
-      # Whereas the input pcoll calls aggregate_stat_var on a single statistic
-      # variable at a time, here we compute the full aggregation state for all
-      # variables and statistics at once from the first chunk of predictions and
-      # targets. This constructs the template used by xbeam to know the data
-      # variables, dims, and coords that will be written to.
-      template = _get_template_aggregation_state_dataset(
-          self.metrics,
-          self.predictions_loader,
-          self.targets_loader,
-          self.times,
-          agg,
+      _validate_zarr_chunks_time_dims(self.zarr_chunks, self.times)
+      label_suffix = f'_{agg_name}' if agg_name else ''
+
+      # Compute the first-chunk template inside a Beam worker via AsSingleton
+      # so the pipeline controller stays lightweight and does not load large
+      # ensemble forecast chunks in the controller process.
+      def _build_worker_agg_state_template(
+          _,
+          metrics=self.metrics,
+          predictions_loader=self.predictions_loader,
+          targets_loader=self.targets_loader,
+          times=self.times,
+          agg=agg,
           setup_fn=self.setup_fn,
           ignore_missing_variables=self.ignore_missing_variables,
+          zarr_chunks=self.zarr_chunks,
+          attrs=self.attrs,
           allow_prediction_mask=self.allow_prediction_mask,
+      ) -> xr.Dataset:
+        template = _get_template_aggregation_state_dataset(
+            metrics,
+            predictions_loader,
+            targets_loader,
+            times,
+            agg,
+            setup_fn=setup_fn,
+            ignore_missing_variables=ignore_missing_variables,
+            allow_prediction_mask=allow_prediction_mask,
+        )
+        if attrs:
+          template = template.assign_attrs(attrs)
+        storage_chunks = _compute_agg_state_storage_chunks(
+            template, times, zarr_chunks
+        )
+        return _chunk_template_for_zarr(template, storage_chunks)
+
+      template_pcoll = (
+          pcoll.pipeline
+          | f'CreateAggStateTemplateSeed{label_suffix}' >> beam.Create([None])
+          | f'BuildAggStateTemplate{label_suffix}'
+          >> beam.Map(_build_worker_agg_state_template)
       )
-
-      if self.attrs:
-        template = template.assign_attrs(self.attrs)
-
-      dim_sizes = typing.cast(Mapping[str, int], template.sizes)
-
-      in_chunks = {}
-      for dim, size in dim_sizes.items():
-        if dim == 'init_time':
-          in_chunks[dim] = self.times.init_time_chunk_size or -1
-        elif dim == 'lead_time':
-          in_chunks[dim] = self.times.lead_time_chunk_size or -1
-        else:
-          in_chunks[dim] = size
-      out_chunks = in_chunks.copy()
-      if self.zarr_chunks:
-        out_chunks.update(self.zarr_chunks)
-
-      template_coords = frozenset(template.coords)
-      label_suffix = f'_{agg_name}' if agg_name else ''
-      res = (
+      template_singleton = beam.pvalue.AsSingleton(template_pcoll)
+      template_coords_singleton = beam.pvalue.AsSingleton(
+          template_pcoll
+          | f'ExtractAggStateTemplateCoords{label_suffix}'
+          >> beam.Map(lambda t: frozenset(t.coords))
+      )
+      chunk_pcoll = (
           partitioned_pcoll
           | f'FormatAggStateChunk{label_suffix}'
           >> beam.Map(
               _format_aggregation_state_chunk,
-              coords_to_keep=template_coords,
+              coords_to_keep=template_coords_singleton,
           )
-          | f'RechunkAggState{label_suffix}'
-          >> xbeam.Rechunk(
-              dim_sizes=dim_sizes,
-              source_chunks=in_chunks,
-              target_chunks=out_chunks,
-              itemsize=4,
-          )
+      )
+      res = (
+          chunk_pcoll
           | f'WriteAggregationStateToZarr{label_suffix}'
           >> xbeam.ChunksToZarr(
               target_path,
-              template=template,
-              zarr_chunks=out_chunks,
+              template=template_singleton,
           )
       )
       results.append(res)
@@ -978,7 +1160,9 @@ def define_pipeline(
       aggregators are specified.
     setup_fn: (Optional) A function to call once per worker in
       LoadPredictionsAndTargets.
-    zarr_chunks: Optional chunking specification for Zarr output files.
+    zarr_chunks: Optional on-disk Zarr storage chunking specification for Zarr
+      output files (overriding the in-memory `eval_chunks` derived from `times`;
+      triggers `xbeam.Rechunk` when different from `eval_chunks`).
     ignore_missing_variables: (Optional) If True, filter targets and predictions
       chunks to their common variables. Default: False.
     chunk_metrics_by_lead_time: (Optional) If True, compute metrics and write
@@ -1004,9 +1188,18 @@ def define_pipeline(
         'be specified.'
     )
 
+  if isinstance(aggregator, Mapping):
+    aggregators_for_check = aggregator.values()
+  else:
+    aggregators_for_check = [aggregator]
+  need_time_combine = any(
+      agg.reduce_dims or agg.bin_by for agg in aggregators_for_check
+  )
+
   summed_stat_chunks = (
       root
       | 'CreateTimeChunks' >> beam.Create(times.iter_with_chunk_offsets())
+      | 'ReshuffleTimeChunks' >> beam.Reshuffle()
       | beam.ParDo(
           LoadPredictionsAndTargets(
               predictions_loader,
@@ -1024,20 +1217,25 @@ def define_pipeline(
           ComputeStatisticsAggregateAndPrepareForCombine(
               metrics,
               aggregator,
+              require_time_offsets=not need_time_combine,
               allow_prediction_mask=allow_prediction_mask,
           )
       )
-      # Sum up the statistic DataArrays over dimensions of the TimeChunks that
-      # we are reducing over, typically just init_time but can also be
-      # lead_time. This is done separately for each statistic, each variable,
-      # and each chunk offset along dimensions not being reduced over (e.g.
-      # typically lead_time is not reduced over).
-      # If reduce_dims=[], this should be an identity pass-through, because
-      # the keys include init_time and lead_time offsets, so there should only
-      # be one DataArray element per key.
-      | 'SumPerStatisticPerVariableAndPerUnreducedOffset'
-      >> beam.CombinePerKey(beam_utils.CombiningSum())
   )
+  if need_time_combine:
+    # Sum up the statistic DataArrays over dimensions of the TimeChunks that
+    # we are reducing over, typically just init_time but can also be
+    # lead_time. This is done separately for each statistic, each variable,
+    # and each chunk offset along dimensions not being reduced over (e.g.
+    # typically lead_time is not reduced over).
+    # When neither init_time nor lead_time is in reduce_dims, the keys include
+    # both init_time and lead_time offsets so there is only one DataArray
+    # element per key and we skip CombinePerKey to avoid shuffling all chunks.
+    summed_stat_chunks = (
+        summed_stat_chunks
+        | 'SumPerStatisticPerVariableAndPerUnreducedOffset'
+        >> beam.CombinePerKey(beam_utils.CombiningSum())
+    )
 
   write_agg_state_as_zarr = _is_zarr_path(aggregation_state_out_path)
   if aggregation_state_out_path is not None and write_agg_state_as_zarr:
@@ -1231,7 +1429,18 @@ def _expand_template_time_dimensions(
     times: time_chunks.TimeChunks,
 ) -> xr.Dataset:
   """Convert first chunk to template, expanding time dimensions if necessary."""
-  template = xbeam.make_template(first_chunk)
+  # Xarray-beam doesn't allow writing dimensionless scalars when writing chunks.
+  # Here we exclude scalar coordinates from lazy_vars so setup_zarr writes them
+  # once when creating the Zarr store. This also ensures that the scalar
+  # coordinates are unchunked, which makes xbeam.write_chunk_to_zarr strip them
+  # from each chunk before writing, preventing a ValueError when writing a
+  # chunk with to_zarr(region=...).
+  lazy_vars = {str(k) for k in first_chunk.data_vars} | {
+      str(k)
+      for k, c in first_chunk.coords.items()
+      if k not in first_chunk.indexes and c.dims
+  }
+  template = xbeam.make_template(first_chunk, lazy_vars=lazy_vars)
 
   if 'mask' in template.coords:
     raise ValueError(
@@ -1307,22 +1516,9 @@ def define_unaggregated_pipeline(
       allow_prediction_mask=allow_prediction_mask,
   )
   dim_sizes = typing.cast(Mapping[str, int], template.sizes)
-
-  stat_chunks = {}
-  for dim, size in dim_sizes.items():
-    if dim == 'init_time':
-      stat_chunks[dim] = times.init_time_chunk_size or -1
-    elif dim == 'lead_time':
-      stat_chunks[dim] = times.lead_time_chunk_size or -1
-    else:
-      stat_chunks[dim] = size  # unchunked
-
-  if zarr_chunks is None:
-    zarr_chunks = {}
-
-  # Use any entries in stat_chunks as defaults for zarr_chunks.
-  # Consider raising an error for missing dimensions instead?
-  zarr_chunks = stat_chunks | zarr_chunks  # pyrefly: ignore[unsupported-operation]
+  stat_chunks, zarr_chunks = _compute_eval_and_storage_chunks(
+      template, times, zarr_chunks
+  )
 
   _ = (
       root
@@ -1373,10 +1569,17 @@ def _load_first_chunk(
   except IndexError:
     raise ValueError('Cannot generate template: TimeChunks is empty') from None
 
-  targets_chunk = targets_loader.load_chunk(first_init_times, first_lead_times)
-  predictions_chunk = predictions_loader.load_chunk(
+  # Deepcopy loaders so controller-side template generation does not mutate
+  # loader caches/handles before pipeline serialization.
+  local_targets_loader = copy.deepcopy(targets_loader)
+  local_predictions_loader = copy.deepcopy(predictions_loader)
+  targets_chunk = local_targets_loader.load_chunk(
+      first_init_times, first_lead_times
+  )
+  predictions_chunk = local_predictions_loader.load_chunk(
       first_init_times, first_lead_times, targets_chunk
   )
+  del local_targets_loader, local_predictions_loader
   if ignore_missing_variables:
     common_vars = [v for v in targets_chunk.keys() if v in predictions_chunk]
     targets_chunk = {v: targets_chunk[v] for v in common_vars}
