@@ -1234,6 +1234,46 @@ class BeamPipelineTest(parameterized.TestCase):
     _run(allow_prediction_mask=True)
 
 
+class MaterializedAggregationTest(absltest.TestCase):
+
+  def test_lazy_side_input_does_not_escape_chunk(self):
+    # The prediction and target data are eager; the land/sea mask alone
+    # introduces a Dask graph into the aggregation.
+    predictions = xr.DataArray(
+        [[1., 2.], [3., 4.]],
+        dims=['latitude', 'longitude'],
+        coords={'latitude': [-10, 10], 'longitude': [0, 10]},
+    )
+    targets = xr.zeros_like(predictions)
+    mask = xr.DataArray(
+        [[1., 0.], [1., 0.]], coords=predictions.coords,
+        dims=predictions.dims,
+    ).chunk({'latitude': 1})
+    aggregator = aggregation.Aggregator(
+        reduce_dims=['latitude', 'longitude'],
+        bin_by=[binning.LandSea(mask)],
+    )
+    transform = beam_pipeline.ComputeStatisticsAggregateAndPrepareForCombine(
+        {'mse': deterministic.MSE()}, aggregator
+    )
+    outputs = dict(transform.process((
+        time_chunks.TimeChunkOffsets(0, 0),
+        ({'v': predictions}, {'v': targets}),
+    )))
+    self.assertLen(outputs, 2)
+    expected = {
+        'sum_weighted_statistics': [10., 20.],
+        'sum_weights': [2., 2.],
+    }
+    for key, value in outputs.items():
+      self.assertIsInstance(value.data, np.ndarray)
+      np.testing.assert_allclose(
+          value.sel(land_sea=['land', 'sea']).values, expected[key.type]
+      )
+    # The original side input remains lazy and can be reused.
+    self.assertIsNotNone(mask.chunks)
+
+
 class CombiningSumTest(absltest.TestCase):
 
   def test_merge_empty_or_all_none_returns_none(self):
