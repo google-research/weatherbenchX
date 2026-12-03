@@ -353,6 +353,106 @@ class BeamPipelineTest(parameterized.TestCase):
     # There can be small differences due to numerical errors.
     xr.testing.assert_allclose(direct_results, pipeline_results, atol=1e-5)
 
+  def test_unaggregated_pipeline_preserves_scalar_coords(self):
+    preds_with_scalar = self.predictions.assign_coords(height=500)
+    targets_with_scalar = self.targets.assign_coords(height=500)
+    preds_path = self.create_tempdir('preds_scalar.zarr').full_path
+    targets_path = self.create_tempdir('targets_scalar.zarr').full_path
+    preds_with_scalar.to_zarr(preds_path)
+    targets_with_scalar.to_zarr(targets_path)
+
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(path=preds_path)
+    target_loader = xarray_loaders.TargetsFromXarray(path=targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+
+    results_path = self.create_tempdir('results_scalar.zarr').full_path
+    with test_pipeline.TestPipeline() as root:
+      beam_pipeline.define_unaggregated_pipeline(
+          root,
+          times,
+          prediction_loader,
+          target_loader,
+          all_metrics,
+          out_path=results_path,
+      )
+    pipeline_results = xr.open_zarr(results_path).compute()
+    self.assertIn('height', pipeline_results.coords)
+    self.assertEqual(int(pipeline_results.coords['height'].values), 500)
+
+  def test_aggregation_state_zarr_rechunking(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    agg = aggregation.Aggregator(reduce_dims=['latitude', 'longitude'])
+
+    agg_state_path = self.create_tempdir('agg_state_rechunk.zarr').full_path
+    with test_pipeline.TestPipeline() as root:
+      beam_pipeline.define_pipeline(
+          root,
+          times,
+          prediction_loader,
+          target_loader,
+          all_metrics,
+          agg,
+          aggregation_state_out_path=agg_state_path,
+          zarr_chunks={'lead_time': 2},
+      )
+    agg_ds = xr.open_zarr(agg_state_path).compute()
+    self.assertLen(agg_ds['lead_time'], len(times.lead_times))
+    self.assertIn('SquaredError#geopotential#sum_weighted_statistics', agg_ds)
+
+  def test_spatial_only_zarr_chunks_use_worker_template(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    agg = aggregation.Aggregator(reduce_dims=['init_time'])
+
+    agg_state_path = self.create_tempdir('agg_state_spatial.zarr').full_path
+    with mock.patch.object(
+        beam_pipeline,
+        '_get_template_aggregation_state_dataset',
+        wraps=beam_pipeline._get_template_aggregation_state_dataset,
+    ) as spy_template:
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            times,
+            prediction_loader,
+            target_loader,
+            all_metrics,
+            agg,
+            aggregation_state_out_path=agg_state_path,
+            zarr_chunks={'latitude': 2},
+        )
+        # Template generation must be deferred to a Beam worker, not run
+        # eagerly during define_pipeline().
+        spy_template.assert_not_called()
+    agg_ds = xr.open_zarr(agg_state_path).compute()
+    da = agg_ds['SquaredError#geopotential#sum_weighted_statistics']
+    self.assertEqual(dict(zip(da.dims, da.encoding['chunks']))['latitude'], 2)
+
   def _sparse_aggregation_setup(self, init_times, lead_times):
     predictions = test_utils.mock_prediction_data(
         time_start='2020-01-01T00',
@@ -458,6 +558,71 @@ class BeamPipelineTest(parameterized.TestCase):
         )
     })
     xr.testing.assert_allclose(metrics_results, expected)
+
+  def test_sparse_aggregation_multiple_init_times(self):
+    """Tests sparse aggregation with reduce_dims=['index'] across multiple init_time chunks."""
+    init_times = np.array(
+        ['2020-01-01T00', '2020-01-01T06'], dtype='datetime64[ns]'
+    )
+    lead_times = np.arange(0, 12, 6, dtype='timedelta64[h]').astype(
+        'timedelta64[ns]'
+    )
+    prediction_loader, times, all_metrics = self._sparse_aggregation_setup(
+        init_times, lead_times
+    )
+    test_df = pd.DataFrame({
+        'stationName': ['A', 'A', 'A'],
+        'latitude': [0, 0, 0],
+        'longitude': [0, 0, 0],
+        'timeNominal': np.array(
+            ['2020-01-01T00', '2020-01-01T06', '2020-01-01T12'],
+            dtype='datetime64[ns]',
+        ),
+        '2m_temperature': [0.0, 1.0, 2.0],
+    })
+
+    sparse_path = self.create_tempdir(
+        'test_multi_init/year=2020/month=1'
+    ).full_path
+    test_df.to_parquet(f'{sparse_path}/2020-01.parquet')
+    target_loader = sparse_parquet.SparseObservationsFromParquet(
+        path=sparse_path.split('/year')[0],
+        variables=['2m_temperature'],
+        partitioned_by='month',
+        time_dim='timeNominal',
+        file_tolerance=np.timedelta64(0, 'h'),
+        coordinate_variables=['stationName', 'latitude', 'longitude'],
+    )
+    aggregation_method = aggregation.Aggregator(
+        reduce_dims=['index'],
+        bin_by=[
+            binning.ByExactCoord('init_time'),
+            binning.ByExactCoord('stationName'),
+        ],
+    )
+    metrics_path = self.create_tempfile('metrics_multi_init.nc').full_path
+    with test_pipeline.TestPipeline() as root:
+      beam_pipeline.define_pipeline(
+          root,
+          times,
+          prediction_loader,
+          target_loader,
+          all_metrics,
+          aggregation_method,
+          out_path=metrics_path,
+      )
+    pipeline_results = xr.open_dataset(metrics_path).compute()
+    targets_chunk = target_loader.load_chunk(init_times, lead_times)
+    predictions_chunk = prediction_loader.load_chunk(
+        init_times, lead_times, targets_chunk
+    )
+    statistics = metrics_base.compute_unique_statistics_for_all_metrics(
+        all_metrics, predictions_chunk, targets_chunk
+    )
+    expected = aggregation_method.aggregate_statistics(
+        statistics
+    ).metric_values(all_metrics)
+    xr.testing.assert_allclose(pipeline_results, expected, atol=1e-5)
 
   def test_sparse_aggregation_no_stations_for_one_lead_time(self):
     """Tests sparse aggregation with one lead time having no stations.
