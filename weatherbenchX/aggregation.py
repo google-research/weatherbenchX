@@ -396,7 +396,12 @@ class Aggregator:
 
       # We need to broadcast the mask to the same shape as the stat, so that
       # reductions over it behave the same as reductions over the full stat.
-      mask = mask.broadcast_like(stat)
+      # Assign the broadcasted mask variable back onto `stat` before extracting
+      # it so non-dimension coords (e.g. binning coords) and existing indexes
+      # are preserved alongside dimension coords.
+      mask = stat.assign_coords(
+          mask=mask.broadcast_like(stat).variable
+      ).mask.drop_vars('mask')
     elif self.skipna:
       mask = ~stat.isnull()
       stat = stat.where(mask, zero)

@@ -430,6 +430,79 @@ class AggregationTest(absltest.TestCase):
     )
     xr.testing.assert_identical(actual, expected)
 
+  def test_by_coord_bins_preserves_non_dim_coord_with_static_mask(self):
+    """Lower-dim mask preserves higher-dim non-dim binning coords."""
+    t_coords = np.array([0, 1])
+    x_coords = np.array([0, 1, 2])
+
+    # 1D mask along `x` masks out the last element.
+    static_mask = xr.DataArray(
+        np.array([True, True, False]),
+        dims=['x'],
+        coords={'x': x_coords},
+    )
+    # 2D non-dimension binning coordinate spanning (-inf, 0), [0, 1), [1, inf).
+    bin_coord = xr.DataArray(
+        np.array(
+            [[-1.0, 0.5, -2.0], [0.5, 2.0, 3.0]],
+            dtype=np.float32,
+        ),
+        dims=['t', 'x'],
+    )
+    targets = xr.DataArray(
+        np.zeros((2, 3), dtype=np.float32),
+        dims=['t', 'x'],
+        coords={
+            't': t_coords,
+            'x': x_coords,
+            'mask': static_mask,
+            'bin_coord': bin_coord,
+        },
+    )
+    predictions = xr.DataArray(
+        np.array(
+            [[2.0, 4.0, 100.0], [6.0, 8.0, 100.0]],
+            dtype=np.float32,
+        ),
+        dims=['t', 'x'],
+        coords={
+            't': t_coords,
+            'x': x_coords,
+            'bin_coord': bin_coord,
+        },
+    )
+    all_metrics = {'bias': deterministic.Bias()}
+    state = self._aggregate(
+        all_metrics,
+        {'var': predictions},
+        {'var': targets},
+        {
+            'reduce_dims': ['t', 'x'],
+            'bin_by': [
+                binning.ByCoordBins(
+                    dim_name='bin_coord',
+                    bin_edges=np.array(
+                        [-np.inf, 0.0, 1.0, np.inf], dtype=np.float32
+                    ),
+                    add_global_bin=True,
+                    bin_dim_name='bin_coord_bins',
+                )
+            ],
+            'masked': True,
+        },
+    )
+    metrics_ds = state.metric_values(all_metrics)
+    bias = metrics_ds['bias.var']
+    # Unmasked values (x=2 with value 100.0 is masked out):
+    #   (-inf, 0) ('-inf'): 2.0 -> mean 2.0
+    #   [0, 1) ('0.0'): 4.0, 6.0 -> mean 5.0
+    #   [1, inf) ('1.0'): 8.0 -> mean 8.0
+    #   global: (2.0 + 4.0 + 6.0 + 8.0) / 4 = 5.0
+    np.testing.assert_allclose(bias.sel(bin_coord_bins='-inf').values, 2.0)
+    np.testing.assert_allclose(bias.sel(bin_coord_bins='0.0').values, 5.0)
+    np.testing.assert_allclose(bias.sel(bin_coord_bins='1.0').values, 8.0)
+    np.testing.assert_allclose(bias.sel(bin_coord_bins='global').values, 5.0)
+
 
 if __name__ == '__main__':
   absltest.main()
