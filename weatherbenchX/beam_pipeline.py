@@ -1007,6 +1007,10 @@ def define_pipeline(
   summed_stat_chunks = (
       root
       | 'CreateTimeChunks' >> beam.Create(times.iter_with_chunk_offsets())
+      # Break fusion between Create and the heavy downstream ParDos so time
+      # chunks fan out across workers instead of bottlenecking on initial
+      # Create bundle(s).
+      | 'ReshuffleTimeChunks' >> beam.Reshuffle()
       | beam.ParDo(
           LoadPredictionsAndTargets(
               predictions_loader,
@@ -1134,98 +1138,6 @@ def _transpose_time_dims_first(ds: xr.Dataset) -> xr.Dataset:
   return ds.transpose(*time_dims, ...)
 
 
-class ComputeAndFormatStatistics(beam.DoFn):
-  """Computes statistics and formats them for xarray-beam."""
-
-  def __init__(
-      self,
-      metrics: Mapping[str, metrics_base.Metric],
-      times: time_chunks.TimeChunks,
-      allow_prediction_mask: bool = True,
-  ):
-    """Init.
-
-    Args:
-      metrics: A dictionary of metrics to compute statistics for.
-      times: TimeChunks instance providing chunk key logic.
-      allow_prediction_mask: If True, allow predictions to contain a 'mask'
-        coordinate.
-    """
-    self.metrics = metrics
-    self.times = times
-    self.allow_prediction_mask = allow_prediction_mask
-
-  def process(
-      self,
-      element: tuple[
-          time_chunks.TimeChunkOffsets,
-          tuple[
-              Mapping[Hashable, xr.DataArray],
-              Mapping[Hashable, xr.DataArray],
-          ],
-      ],
-  ) -> Iterable[tuple[xbeam.Key, xr.Dataset]]:
-    """Computes statistics and yields (chunk_key, dataset) tuples."""
-    time_chunk_offsets, (predictions_chunk, targets_chunk) = element
-
-    statistics_dict = metrics_base.compute_unique_statistics_for_all_metrics(
-        self.metrics,
-        predictions_chunk,
-        targets_chunk,
-        allow_prediction_mask=self.allow_prediction_mask,
-    )
-
-    for stat_name, var_dict in statistics_dict.items():
-      for var_name, da in var_dict.items():
-        name = f'{stat_name}.{var_name}'
-
-        chunk_ds = xr.Dataset({name: da})
-
-        offsets = {}
-        if 'init_time' in chunk_ds.dims:
-          offsets['init_time'] = time_chunk_offsets.init_time
-        if 'lead_time' in chunk_ds.dims:
-          offsets['lead_time'] = time_chunk_offsets.lead_time
-
-        chunk_ds = _transpose_time_dims_first(chunk_ds)
-        chunk_key = xbeam.Key(offsets, vars={name})
-
-        yield chunk_key, chunk_ds
-
-
-def _get_template_dataset(
-    metrics: Mapping[str, metrics_base.Metric],
-    predictions_loader: data_loaders_base.DataLoader,
-    targets_loader: data_loaders_base.DataLoader,
-    times: time_chunks.TimeChunks,
-    setup_fn: Optional[Callable[[], None]] = None,
-    ignore_missing_variables: bool = False,
-    allow_prediction_mask: bool = True,
-) -> xr.Dataset:
-  """Computes statistics for the first chunk to create a template dataset."""
-  logging.info('Building template with data from first chunk')
-
-  predictions_chunk, targets_chunk = _load_first_chunk(
-      predictions_loader,
-      targets_loader,
-      times,
-      setup_fn=setup_fn,
-      ignore_missing_variables=ignore_missing_variables,
-  )
-  statistics_dict = metrics_base.compute_unique_statistics_for_all_metrics(
-      metrics,
-      predictions_chunk,
-      targets_chunk,
-      allow_prediction_mask=allow_prediction_mask,
-  )
-  first_chunk = xr.Dataset()
-  for stat_name, var_dict in statistics_dict.items():
-    for var_name, da in var_dict.items():
-      first_chunk[f'{stat_name}.{var_name}'] = da
-
-  return _expand_template_time_dimensions(first_chunk, times)
-
-
 def _expand_template_time_dimensions(
     first_chunk: xr.Dataset,
     times: time_chunks.TimeChunks,
@@ -1260,100 +1172,6 @@ def _expand_template_time_dimensions(
     template.coords['valid_time'] = template.init_time + template.lead_time
 
   return template
-
-
-# TOOD: shoyer - consider renaming this function to refer to "statistics" (vs
-# the metrics calculated by define_pipeline)
-def define_unaggregated_pipeline(
-    root: beam.Pipeline,
-    times: time_chunks.TimeChunks,
-    predictions_loader: data_loaders_base.DataLoader,
-    targets_loader: data_loaders_base.DataLoader,
-    metrics: Mapping[str, metrics_base.Metric],
-    out_path: str,
-    zarr_chunks: Mapping[str, int] | None = None,
-    setup_fn: Optional[Callable[[], None]] = None,
-    ignore_missing_variables: bool = False,
-    allow_prediction_mask: bool = True,
-):
-  """Defines a Beam pipeline that calculates statistics without aggregation.
-
-  Outputs statistics for all predictions and targets to a single Zarr store,
-  which assumes that all statistics have compatible coordinates. If this is not
-  the case, you'll need to run separate pipelines for incompatible statistics.
-
-  Args:
-    root: Pipeline root.
-    times: TimeChunks instance. Must implement `get_chunk_key(index)` returning
-      a Dict[str, slice] and `get_zarr_chunks()` returning Dict[str, int].
-    predictions_loader: DataLoader instance for predictions.
-    targets_loader: DataLoader instance for targets.
-    metrics: A dictionary of metrics to compute statistics for.
-    out_path: The full path to write the output Zarr store to.
-    zarr_chunks: (Optional) A dictionary of chunks to use for the output Zarr
-      store. If None, the chunks will match those of TimeChunks.
-    setup_fn: (Optional) A function to call once per worker in
-      LoadPredictionsAndTargets.
-    ignore_missing_variables: (Optional) If True, filter targets and predictions
-      chunks to their common variables. Default: False.
-  """
-  template = _get_template_dataset(
-      metrics,
-      predictions_loader,
-      targets_loader,
-      times,
-      setup_fn=setup_fn,
-      ignore_missing_variables=ignore_missing_variables,
-      allow_prediction_mask=allow_prediction_mask,
-  )
-  dim_sizes = typing.cast(Mapping[str, int], template.sizes)
-
-  stat_chunks = {}
-  for dim, size in dim_sizes.items():
-    if dim == 'init_time':
-      stat_chunks[dim] = times.init_time_chunk_size or -1
-    elif dim == 'lead_time':
-      stat_chunks[dim] = times.lead_time_chunk_size or -1
-    else:
-      stat_chunks[dim] = size  # unchunked
-
-  if zarr_chunks is None:
-    zarr_chunks = {}
-
-  # Use any entries in stat_chunks as defaults for zarr_chunks.
-  # Consider raising an error for missing dimensions instead?
-  zarr_chunks = stat_chunks | zarr_chunks  # pyrefly: ignore[unsupported-operation]
-
-  _ = (
-      root
-      | 'CreateTimeChunks' >> beam.Create(times.iter_with_chunk_offsets())
-      | 'LoadPredictionsAndTargets'
-      >> beam.ParDo(
-          LoadPredictionsAndTargets(
-              predictions_loader,
-              targets_loader,
-              setup_fn=setup_fn,
-              ignore_missing_variables=ignore_missing_variables,
-          )
-      )
-      | 'ComputeAndFormatStatistics'
-      >> beam.ParDo(
-          ComputeAndFormatStatistics(
-              metrics, times, allow_prediction_mask=allow_prediction_mask
-          )
-      )
-      | 'Rechunk'
-      >> xbeam.Rechunk(
-          dim_sizes,
-          stat_chunks,
-          zarr_chunks,
-          itemsize=4,  # assumes float32
-      )
-      | 'WriteStatisticsToZarr'
-      >> xbeam.ChunksToZarr(
-          out_path, template=template, zarr_chunks=zarr_chunks
-      )
-  )
 
 
 def _load_first_chunk(
