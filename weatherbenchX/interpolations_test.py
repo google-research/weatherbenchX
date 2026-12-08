@@ -378,6 +378,29 @@ class GridToSparseWithAltitudeAdjustmentTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'reference must be provided'):
       interpolator.interpolate_data_array(da, None)
 
+  def test_interpolate_strips_reference_mask(self):
+    da = xr.DataArray(
+        [[1.0, 2.0], [3.0, 4.0]],
+        dims=('latitude', 'longitude'),
+        coords={'latitude': [0.0, 1.0], 'longitude': [0.0, 1.0]},
+    )
+    reference = xr.DataArray(
+        [10.0, 20.0],
+        dims=('index',),
+        coords={
+            'index': [0, 1],
+            'latitude': ('index', [0.0, 1.0]),
+            'longitude': ('index', [0.0, 1.0]),
+            'mask': ('index', [True, False]),
+        },
+    )
+    interpolator = interpolations.InterpolateToReferenceCoords(
+        method='nearest', dims=['latitude', 'longitude']
+    )
+    result = interpolator.interpolate({'x': da}, {'x': reference})
+    self.assertNotIn('mask', result['x'].coords)
+    np.testing.assert_allclose(result['x'].values, [1.0, 4.0])
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -214,6 +214,22 @@ class WindVectorSquaredError(base.Statistic):
       predictions_v = predictions[v]
       targets_u = targets[u]
       targets_v = targets[v]
+      # Intersect all present masks across u and v so any entry masked out in
+      # any individual mask is masked out in the vector squared error (rather
+      # than letting xarray drop mismatched 'mask' coordinates).
+      masks = [
+          da.coords['mask']
+          for da in (predictions_u, predictions_v, targets_u, targets_v)
+          if 'mask' in da.coords
+      ]
+      if masks:
+        combined_mask = masks[0]
+        for mask in masks[1:]:
+          combined_mask = combined_mask & mask
+        predictions_u = predictions_u.assign_coords(mask=combined_mask)
+        predictions_v = predictions_v.assign_coords(mask=combined_mask)
+        targets_u = targets_u.assign_coords(mask=combined_mask)
+        targets_v = targets_v.assign_coords(mask=combined_mask)
       se = (predictions_u - targets_u) ** 2 + (predictions_v - targets_v) ** 2
       out[vector] = se
     return out

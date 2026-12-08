@@ -232,7 +232,7 @@ class ComputationTest(parameterized.TestCase):
     target = xr.DataArray([1.0, 2.0], dims=('x',))
     with self.assertRaisesRegex(ValueError, 'allow_prediction_mask=False'):
       computation.update_masks_for_targets_and_predictions(
-          {'a': pred}, {'a': target}, allow_prediction_mask=False
+          {'a': pred}, {'a': target}
       )
 
 

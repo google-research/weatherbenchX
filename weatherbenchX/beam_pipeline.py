@@ -189,7 +189,7 @@ class ComputeStatisticsAggregateAndPrepareForCombine(beam.DoFn):
       self,
       metrics: Mapping[str, metrics_base.Metric],
       aggregator: aggregation.Aggregator | Mapping[str, aggregation.Aggregator],
-      allow_prediction_mask: bool = True,
+      allow_prediction_mask: bool = False,
   ):
     self.metrics = metrics
     self.allow_prediction_mask = allow_prediction_mask
@@ -582,7 +582,7 @@ def _get_template_metrics_dataset(
     aggregator: aggregation.Aggregator,
     setup_fn: Optional[Callable[[], None]] = None,
     ignore_missing_variables: bool = False,
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> xr.Dataset:
   """Computes metrics for first chunk to create a template dataset."""
   logging.info('Building metrics template with data from first chunk')
@@ -644,7 +644,7 @@ class WriteMetricsChunksToZarr(beam.PTransform):
       ignore_missing_variables: bool = False,
       zarr_chunks: Mapping[str, int] | None = None,
       attrs: Mapping[str, Any] | None = None,
-      allow_prediction_mask: bool = True,
+      allow_prediction_mask: bool = False,
   ):
     super().__init__()
     self.out_path = out_path
@@ -807,7 +807,7 @@ class WriteAggregationStateChunksToZarr(beam.PTransform):
       ignore_missing_variables: bool = False,
       zarr_chunks: Mapping[str, int] | None = None,
       attrs: Mapping[str, Any] | None = None,
-      allow_prediction_mask: bool = True,
+      allow_prediction_mask: bool = False,
   ):
     super().__init__()
     self.aggregation_state_out_path = aggregation_state_out_path
@@ -954,7 +954,7 @@ def define_pipeline(
     ignore_missing_variables: bool = False,
     chunk_metrics_by_lead_time: bool = False,
     attrs: Mapping[str, Any] | None = None,
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ):
   """Defines a beam pipeline for calculating aggregated metrics.
 
@@ -1203,7 +1203,7 @@ def _compute_aggregation_state(
     aggregator: aggregation.Aggregator,
     predictions_chunk: Mapping[Hashable, xr.DataArray],
     targets_chunk: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> aggregation.AggregationState:
   """Computes AggregationState for a single chunk."""
   statistics = metrics_base.compute_unique_statistics_for_all_metrics(
@@ -1220,7 +1220,7 @@ def _compute_aggregation_state_dataset(
     aggregator: aggregation.Aggregator,
     predictions_chunk: Mapping[Hashable, xr.DataArray],
     targets_chunk: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> xr.Dataset:
   """Computes the AggregationState dataset for a single chunk."""
   aggregation_state = _compute_aggregation_state(
@@ -1241,7 +1241,7 @@ def _get_template_aggregation_state_dataset(
     aggregator: aggregation.Aggregator,
     setup_fn: Optional[Callable[[], None]] = None,
     ignore_missing_variables: bool = False,
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> xr.Dataset:
   """Computes AggregationState dataset for the first chunk to create a template dataset."""
   logging.info('Building AggregationState template with data from first chunk.')

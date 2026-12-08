@@ -268,7 +268,7 @@ def generate_unique_statistics_for_all_metrics(
     metrics: Mapping[str, Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> Iterator[tuple[str, Mapping[Hashable, xr.DataArray]]]:
   from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
 
@@ -281,7 +281,7 @@ def compute_unique_statistics_for_all_metrics(
     metrics: Mapping[str, Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> Mapping[str, Mapping[Hashable, xr.DataArray]]:
   from weatherbenchX.metrics import computation  # pylint: disable=g-import-not-at-top
 

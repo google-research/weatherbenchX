@@ -22,7 +22,7 @@ import xarray as xr
 def update_masks_for_targets_and_predictions(
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> tuple[Mapping[Hashable, xr.DataArray], Mapping[Hashable, xr.DataArray]]:
   """Aligns prediction and target masks so they are consistent.
 
@@ -131,7 +131,7 @@ def generate_unique_statistics_for_all_metrics(
     metrics: Mapping[str, base.Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> Iterator[tuple[str, Mapping[Hashable, xr.DataArray]]]:
   """Like compute_unique_statistics_for_all_metrics, but yields k/v pairs.
 
@@ -182,7 +182,7 @@ def compute_unique_statistics_for_all_metrics(
     metrics: Mapping[str, base.Metric],
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> Mapping[str, Mapping[Hashable, xr.DataArray]]:
   """Computes unique statistics for all metrics.
 
