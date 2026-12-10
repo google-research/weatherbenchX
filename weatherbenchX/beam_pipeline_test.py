@@ -1131,7 +1131,7 @@ class BeamPipelineTest(parameterized.TestCase):
         masked=True,
     )
 
-    def _run(allow_prediction_mask: bool):
+    def _run(**kwargs):
       if chunk_metrics_by_lead_time:
         out_path = os.path.join(self.create_tempdir().full_path, 'metrics.zarr')
       else:
@@ -1153,7 +1153,7 @@ class BeamPipelineTest(parameterized.TestCase):
             out_path=out_path,
             aggregation_state_out_path=agg_state_path,
             chunk_metrics_by_lead_time=chunk_metrics_by_lead_time,
-            allow_prediction_mask=allow_prediction_mask,
+            **kwargs,
         )
 
     # PrismRunner (used by OSS Beam DirectRunner) wraps worker ValueErrors in
@@ -1161,7 +1161,7 @@ class BeamPipelineTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         (ValueError, RuntimeError), 'allow_prediction_mask=False'
     ):
-      _run(allow_prediction_mask=False)
+      _run()
 
     _run(allow_prediction_mask=True)
 

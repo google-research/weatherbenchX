@@ -470,7 +470,7 @@ def compute_metric_values_for_single_chunk(
     aggregator: Aggregator,
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
-    allow_prediction_mask: bool = True,
+    allow_prediction_mask: bool = False,
 ) -> xr.Dataset:
   """Convenience function to compute metric results for a given predictions/targets pair.
 
