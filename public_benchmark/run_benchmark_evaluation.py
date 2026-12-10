@@ -376,8 +376,6 @@ def main(argv: Sequence[str]) -> None:
       weigh_by=[weighting.GridAreaWeighting()],
       bin_by=bin_by,
       masked=True,  # required for SEEPS and Keisler
-      # Wind vector doesn't handle nan_mask properly at the moment.
-      skipna=True if PREDICTION.value == 'keisler' else False,
   )
 
   ##############################################################################
@@ -392,6 +390,11 @@ def main(argv: Sequence[str]) -> None:
   out_path = os.path.join(OUTPUT_DIR.value, filename)  # pyrefly: ignore[no-matching-overload]
   print(f'Save path: {out_path}')
 
+  # TODO(stratismarkou): Revisit whether benchmark models (Keisler, Aurora,
+  # WeatherMesh4) can avoid prediction NaN masks instead of opting in here.
+  allow_prediction_mask = prediction_config.get('data_loader_kwargs', {}).get(
+      'add_nan_mask', False
+  )
   with beam.Pipeline(runner=RUNNER.value, argv=argv) as root:
     beam_pipeline.define_pipeline(
         root,
@@ -401,6 +404,7 @@ def main(argv: Sequence[str]) -> None:
         all_metrics,
         aggregation_method,
         out_path=out_path,
+        allow_prediction_mask=allow_prediction_mask,
     )
 
 

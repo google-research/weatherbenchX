@@ -52,8 +52,17 @@ class Interpolation(abc.ABC):
     if reference is None:
       return xarray_tree.map_structure(self.interpolate_data_array, ds)
     else:
+      # If reference (e.g. a sparse target) carries a 'mask' coordinate, xarray
+      # can silently propagate it onto the interpolated prediction even when
+      # add_nan_mask=False on the prediction loader. Drop 'mask' from reference
+      # here; mask alignment happens later in
+      # metrics.computation.update_masks_for_targets_and_predictions.
+      reference_without_mask = xarray_tree.map_structure(
+          lambda ref: ref.drop_vars('mask') if 'mask' in ref.coords else ref,
+          reference,
+      )
       return xarray_tree.map_structure(
-          self.interpolate_data_array, ds, reference
+          self.interpolate_data_array, ds, reference_without_mask
       )
 
 
@@ -255,7 +264,6 @@ class InterpolateToReferenceCoords(Interpolation):
       da: xr.DataArray,
       reference: xr.DataArray,
   ) -> xr.DataArray:
-
     if self._wrap_longitude:
       da = pad_longitude(da)
 
