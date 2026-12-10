@@ -66,7 +66,7 @@ def _create_lon_mask(
   """Computes a boolean mask for a longitude limits region."""
   # Make sure we are in the [0, 360] interval.
   lon = np.mod(lon, 360)  # pyrefly: ignore[bad-assignment]
-  lon_lims = np.mod(lon_lims[0], 360), np.mod(lon_lims[1], 360)
+  lon_lims = np.mod(lon_lims[0], 360), np.mod(lon_lims[1], 360)  # pyrefly: ignore[bad-assignment]
   if lon_lims[1] > lon_lims[0]:
     # Same as the latitude.
     lon_mask = np.logical_and(lon >= lon_lims[0], lon <= lon_lims[1])
@@ -233,7 +233,7 @@ class LatitudeBins(Binning):
       lat_end = lat_start + self._degrees
       mask = _create_lat_mask(
           statistic.latitude,
-          (lat_start, lat_end),
+          (lat_start, lat_end),  # pyrefly: ignore[bad-argument-type]
       )
       # Broadcast the mask to the shape of statistic
       mask = mask.broadcast_like(statistic)
@@ -278,7 +278,7 @@ class LongitudeBins(Binning):
       lon_end = lon_start + self._degrees
       mask = _create_lon_mask(
           statistic.longitude,
-          (lon_start, lon_end),
+          (lon_start, lon_end),  # pyrefly: ignore[bad-argument-type]
       )
       # Broadcast the mask to the shape of statistic
       mask = mask.broadcast_like(statistic)
