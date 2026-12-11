@@ -376,8 +376,6 @@ def main(argv: Sequence[str]) -> None:
       weigh_by=[weighting.GridAreaWeighting()],
       bin_by=bin_by,
       masked=True,  # required for SEEPS and Keisler
-      # Wind vector doesn't handle nan_mask properly at the moment.
-      skipna=True if PREDICTION.value == 'keisler' else False,
   )
 
   ##############################################################################

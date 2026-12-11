@@ -16,10 +16,12 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-import xarray as xr
+from weatherbenchX import aggregation
+from weatherbenchX.metrics import base as metrics_base
 from weatherbenchX.metrics import deterministic
 from weatherbenchX.metrics import metrics_test_utils
 from weatherbenchX.metrics import wrappers
+import xarray as xr
 
 
 class RelativeIntensityTest(parameterized.TestCase):
@@ -216,6 +218,36 @@ class RelativeIntensityTest(parameterized.TestCase):
     self.assertTrue(np.isnan(result['metric.var'].values))
     self.assertIn('mask', result['metric.var'].coords)
     self.assertEqual(result['metric.var'].coords['mask'].item(), 1)
+
+
+class WindVectorRMSETest(absltest.TestCase):
+
+  def test_wind_vector_squared_error_intersects_differing_uv_masks(self):
+    coords = {'index': [0, 1, 2]}
+    pred_u = xr.DataArray([1.0, 2.0, 3.0], dims=('index',), coords=coords)
+    pred_v = xr.DataArray([1.0, 2.0, 3.0], dims=('index',), coords=coords)
+    targ_u = xr.DataArray(
+        [1.0, np.nan, 0.0],
+        dims=('index',),
+        coords={**coords, 'mask': ('index', [True, False, True])},
+    )
+    targ_v = xr.DataArray(
+        [1.0, 2.0, np.nan],
+        dims=('index',),
+        coords={**coords, 'mask': ('index', [True, True, False])},
+    )
+    metrics = {
+        'rmse': deterministic.WindVectorRMSE(
+            u_name='u', v_name='v', vector_name='wind'
+        )
+    }
+    statistics = metrics_base.compute_unique_statistics_for_all_metrics(
+        metrics, {'u': pred_u, 'v': pred_v}, {'u': targ_u, 'v': targ_v}
+    )
+    aggregator = aggregation.Aggregator(reduce_dims=['index'], masked=True)
+    result = aggregator.aggregate_statistics(statistics).metric_values(metrics)
+    # Only index 0 is valid in both u and v (error 0).
+    np.testing.assert_allclose(result['rmse.wind'].values, 0.0)
 
 
 if __name__ == '__main__':

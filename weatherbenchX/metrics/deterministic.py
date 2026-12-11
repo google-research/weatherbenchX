@@ -20,6 +20,7 @@ import numpy as np
 import jax.numpy as jnp
 from weatherbenchX import xarray_tree
 from weatherbenchX.metrics import base
+from weatherbenchX.metrics import computation
 import xarray as xr
 import xarray.ufuncs as xu
 
@@ -214,6 +215,11 @@ class WindVectorSquaredError(base.Statistic):
       predictions_v = predictions[v]
       targets_u = targets[u]
       targets_v = targets[v]
+      predictions_u, predictions_v, targets_u, targets_v = (
+          computation.intersect_masks(
+              predictions_u, predictions_v, targets_u, targets_v
+          )
+      )
       se = (predictions_u - targets_u) ** 2 + (predictions_v - targets_v) ** 2
       out[vector] = se
     return out

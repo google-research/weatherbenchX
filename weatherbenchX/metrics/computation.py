@@ -19,6 +19,29 @@ from weatherbenchX.metrics import base
 import xarray as xr
 
 
+def intersect_masks(*arrays: xr.DataArray) -> tuple[xr.DataArray, ...]:
+  """Intersects all present 'mask' coordinates across the given DataArrays.
+
+  Any entry masked out in any individual mask is masked out in all returned
+  DataArrays (rather than letting xarray drop mismatched 'mask' coordinates
+  during arithmetic). If none of the arrays have a 'mask' coordinate, they are
+  returned unchanged.
+
+  Args:
+    *arrays: DataArrays whose 'mask' coordinates should be intersected.
+
+  Returns:
+    Tuple of DataArrays with the intersected 'mask' coordinate assigned.
+  """
+  masks = [da.coords['mask'] for da in arrays if 'mask' in da.coords]
+  if not masks:
+    return arrays
+  combined_mask = masks[0]
+  for mask in masks[1:]:
+    combined_mask = combined_mask & mask
+  return tuple(da.assign_coords(mask=combined_mask) for da in arrays)
+
+
 def update_masks_for_targets_and_predictions(
     predictions: Mapping[Hashable, xr.DataArray],
     targets: Mapping[Hashable, xr.DataArray],
