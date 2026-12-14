@@ -1016,6 +1016,40 @@ def _format_aggregation_state_chunk(
   )
 
 
+# Heuristic caps for batching single-variable AggregationState chunks before
+# writing to Zarr:
+# - _MAX_AGG_STATE_BATCH_BYTES: bounds worker RAM (~25 MiB per 0.1-deg
+#   1801x3600 float32 slice -> ~5 unreduced variables per batch).
+# - _MAX_AGG_STATE_BATCH_VARS: bounds Zarr writer thread fan-out, since
+#   `xbeam.write_chunk_to_zarr` spawns one thread per variable in each batch.
+_MAX_AGG_STATE_BATCH_VARS = 32
+_MAX_AGG_STATE_BATCH_BYTES = 128 * 1024 * 1024
+
+
+def _consolidate_agg_state_batch(
+    batch: Iterable[tuple[xbeam.Key, xr.Dataset]],
+) -> Iterator[tuple[xbeam.Key, xr.Dataset]]:
+  """Consolidates a batch by offset, keeping 0-D and dimensioned vars apart."""
+  # Under a full reduction (e.g. reducing all time and spatial dims), 2D
+  # surface variables reduce to 0-D scalars while 3D variables retain `level`,
+  # both with `key.offsets == {}`. Merging them into one Dataset causes
+  # `xbeam.write_chunk_to_zarr` to pass a non-empty `region` (e.g. `level`),
+  # which xarray's `to_zarr(region=...)` rejects for 0-D variables.
+  # TODO(tomandersson): Consider handling mixed 0-D and dimensioned variables
+  # upstream in xarray_beam (write_chunk_to_zarr) so this split can be removed.
+  scalar_chunks = []
+  dim_chunks = []
+  for key, element in batch:
+    if element.dims:
+      dim_chunks.append((key, element))
+    else:
+      scalar_chunks.append((key, element))
+  if scalar_chunks:
+    yield from xbeam.consolidate_variables(scalar_chunks)
+  if dim_chunks:
+    yield from xbeam.consolidate_variables(dim_chunks)
+
+
 class WriteAggregationStateChunksToZarr(_WriteChunksToZarrBase):
   """Writes chunked AggregationState to a Zarr store using xarray-beam."""
 
@@ -1073,9 +1107,42 @@ class WriteAggregationStateChunksToZarr(_WriteChunksToZarrBase):
       template_singleton: beam.pvalue.AsSingleton,
       label_suffix: str,
   ) -> beam.PCollection:
-    return partitioned_pcoll | f'FormatAggStateChunk{label_suffix}' >> beam.Map(
-        _format_aggregation_state_chunk,
-        template=template_singleton,
+    return (
+        partitioned_pcoll
+        | f'FormatAggStateChunk{label_suffix}'
+        >> beam.Map(
+            _format_aggregation_state_chunk,
+            template=template_singleton,
+        )
+        # Primarily optimizes the unreduced case (when `CombinePerKey` is
+        # skipped), where this stage fuses with chunk generation and receives
+        # back-to-back variables with the same offset that can be merged into
+        # one Zarr write. In other cases (e.g. reducing over `init_time` but
+        # not `lead_time`), offsets may be interleaved across workers, in which
+        # case `consolidate_variables` simply emits smaller per-offset batches,
+        # which is harmless.
+        | f'BatchAggStateChunkVars{label_suffix}'
+        >> beam.BatchElements(
+            # Set min/max batch size to the same value to disable Beam's
+            # adaptive batching. This means batches are always flushed when
+            # their size would exceed _MAX_AGG_STATE_BATCH_BYTES.
+            min_batch_size=_MAX_AGG_STATE_BATCH_BYTES,
+            max_batch_size=_MAX_AGG_STATE_BATCH_BYTES,
+            # If an element's size in bytes is below _MAX_AGG_STATE_BATCH_BYTES
+            # / _MAX_AGG_STATE_BATCH_VARS (e.g. 128 MiB / 32 = 4 MiB), clamp
+            # its element size to the lower bound to ensure we always flush a
+            # batch when it contains _MAX_AGG_STATE_BATCH_VARS variables.
+            element_size_fn=lambda x: max(
+                x[1].nbytes,
+                _MAX_AGG_STATE_BATCH_BYTES // _MAX_AGG_STATE_BATCH_VARS,
+            ),
+        )
+        # Groups each batch by `key.offsets` and merges same-offset variables
+        # into one Dataset (so a batch straddling two lead times yields two
+        # separate `(Key, Dataset)` elements), while keeping 0-D scalar and
+        # dimensioned variables separate for `to_zarr(region=...)`.
+        | f'MergeAggStateChunkVars{label_suffix}'
+        >> beam.FlatMap(_consolidate_agg_state_batch)
     )
 
 

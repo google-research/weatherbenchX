@@ -20,6 +20,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import apache_beam as beam
 from apache_beam.testing import test_pipeline
+from apache_beam.testing import util as beam_test_util
 import numpy as np
 import pandas as pd
 from weatherbenchX import aggregation
@@ -326,6 +327,213 @@ class BeamPipelineTest(parameterized.TestCase):
             aggregation_state_out_path=agg_state_path,
             zarr_chunks={'init_time': -1},
         )
+
+  def test_agg_state_zarr_batches_same_offset_variables(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    aggregation_method = aggregation.Aggregator(reduce_dims=[])
+    writer = beam_pipeline.WriteAggregationStateChunksToZarr(
+        aggregation_state_out_path=self.create_tempdir(
+            'agg_state_batched.zarr'
+        ).full_path,
+        metrics=all_metrics,
+        predictions_loader=prediction_loader,
+        targets_loader=target_loader,
+        times=times,
+        aggregator=aggregation_method,
+    )
+    da = xr.DataArray(
+        np.zeros((1, 1), dtype=np.float32),
+        dims=('init_time', 'lead_time'),
+        coords={
+            'init_time': self.predictions.time.values[:1],
+            'lead_time': self.predictions.prediction_timedelta.values[:1],
+        },
+    )
+    template = xr.Dataset(coords=da.coords)
+    elements = [
+        (
+            beam_pipeline._AggregationKey(
+                type='sum_weighted_statistics',
+                statistic_name='SquaredError',
+                variable_name='geopotential',
+                init_time_offset=0,
+                lead_time_offset=0,
+                aggregator_name=None,
+            ),
+            da,
+        ),
+        (
+            beam_pipeline._AggregationKey(
+                type='sum_weights',
+                statistic_name='SquaredError',
+                variable_name='geopotential',
+                init_time_offset=0,
+                lead_time_offset=0,
+                aggregator_name=None,
+            ),
+            da,
+        ),
+        (
+            beam_pipeline._AggregationKey(
+                type='sum_weighted_statistics',
+                statistic_name='SquaredError',
+                variable_name='temperature',
+                init_time_offset=0,
+                lead_time_offset=1,
+                aggregator_name=None,
+            ),
+            da,
+        ),
+    ]
+
+    def _check_batched(outputs):
+      by_offsets = {
+          tuple(sorted(k.offsets.items())): ds for k, ds in outputs
+      }
+      assert len(outputs) == 2, f'Expected 2 offset groups, got {len(outputs)}'
+      assert set(by_offsets[(('init_time', 0), ('lead_time', 0))].data_vars) == {
+          'SquaredError#geopotential#sum_weighted_statistics',
+          'SquaredError#geopotential#sum_weights',
+      }
+      assert set(by_offsets[(('init_time', 0), ('lead_time', 1))].data_vars) == {
+          'SquaredError#temperature#sum_weighted_statistics',
+      }
+
+    with test_pipeline.TestPipeline() as root:
+      template_singleton = beam.pvalue.AsSingleton(
+          root | 'Template' >> beam.Create([template])
+      )
+      formatted = writer._format_chunks(
+          root | 'Inputs' >> beam.Create(elements),
+          template_singleton,
+          label_suffix='',
+      )
+      beam_test_util.assert_that(formatted, _check_batched)
+
+    # Verify both the variable-count clamp and byte cap split same-offset vars.
+    def _make_elem(var_name: str, data: xr.DataArray):
+      return (
+          beam_pipeline._AggregationKey(
+              type='sum_weighted_statistics',
+              statistic_name='SquaredError',
+              variable_name=var_name,
+              init_time_offset=0,
+              lead_time_offset=0,
+              aggregator_name=None,
+          ),
+          data,
+      )
+
+    # 1. Variable-count clamp: each 1x1 Dataset is ~20 bytes (4B data + 16B
+    # time coords). With max_vars=2, max_bytes=64, the 32-byte floor clamps
+    # each element to 32 bytes -> batches of sizes 2 and 1.
+    def _check_var_cap(outputs):
+      sizes = sorted(len(ds.data_vars) for _, ds in outputs)
+      assert sizes == [1, 2], f'Expected [1, 2], got {sizes}'
+
+    with (
+        mock.patch.object(beam_pipeline, '_MAX_AGG_STATE_BATCH_VARS', 2),
+        mock.patch.object(beam_pipeline, '_MAX_AGG_STATE_BATCH_BYTES', 64),
+    ):
+      with test_pipeline.TestPipeline() as root:
+        template_singleton = beam.pvalue.AsSingleton(
+            root | 'Template' >> beam.Create([template])
+        )
+        formatted = writer._format_chunks(
+            root
+            | 'Inputs'
+            >> beam.Create([
+                _make_elem('a', da),
+                _make_elem('b', da),
+                _make_elem('c', da),
+            ]),
+            template_singleton,
+            label_suffix='',
+        )
+        beam_test_util.assert_that(formatted, _check_var_cap)
+
+    # 2. Byte cap: each 1x1x12 float32 Dataset is 64 bytes (48B data + 16B
+    # time coords). With max_vars=8, max_bytes=80 (floor 10B), 64 + 64 > 80
+    # splits the 2 same-offset vars into two 1-var batches.
+    da_64b = xr.DataArray(
+        np.zeros((1, 1, 12), dtype=np.float32),
+        dims=('init_time', 'lead_time', 'x'),
+        coords={
+            'init_time': self.predictions.time.values[:1],
+            'lead_time': self.predictions.prediction_timedelta.values[:1],
+        },
+    )
+
+    def _check_byte_cap(outputs):
+      sizes = [len(ds.data_vars) for _, ds in outputs]
+      assert sizes == [1, 1], f'Expected [1, 1], got {sizes}'
+
+    with (
+        mock.patch.object(beam_pipeline, '_MAX_AGG_STATE_BATCH_VARS', 8),
+        mock.patch.object(beam_pipeline, '_MAX_AGG_STATE_BATCH_BYTES', 80),
+    ):
+      with test_pipeline.TestPipeline() as root:
+        template_singleton = beam.pvalue.AsSingleton(
+            root | 'Template' >> beam.Create([template])
+        )
+        formatted = writer._format_chunks(
+            root
+            | 'Inputs'
+            >> beam.Create([
+                _make_elem('a', da_64b),
+                _make_elem('b', da_64b),
+            ]),
+            template_singleton,
+            label_suffix='',
+        )
+        beam_test_util.assert_that(formatted, _check_byte_cap)
+
+  def test_agg_state_zarr_full_reduction_mixed_2d_and_3d_vars(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    # Reducing all time and spatial dims turns 2D surface vars into 0-D
+    # scalars while 3D vars retain `level`, both with empty offsets `{}`.
+    agg = aggregation.Aggregator(
+        reduce_dims=['init_time', 'lead_time', 'latitude', 'longitude']
+    )
+    agg_state_path = self.create_tempdir('agg_state_full_red.zarr').full_path
+    with test_pipeline.TestPipeline() as root:
+      beam_pipeline.define_pipeline(
+          root,
+          times,
+          prediction_loader,
+          target_loader,
+          all_metrics,
+          agg,
+          aggregation_state_out_path=agg_state_path,
+      )
+    agg_ds = xr.open_zarr(agg_state_path).compute()
+    self.assertEqual(
+        agg_ds['SquaredError#2m_temperature#sum_weighted_statistics'].dims, ()
+    )
+    self.assertEqual(
+        agg_ds['SquaredError#geopotential#sum_weighted_statistics'].dims,
+        ('level',),
+    )
 
   def test_spatial_only_zarr_chunks_use_worker_template(self):
     times = time_chunks.TimeChunks(
