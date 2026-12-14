@@ -1139,17 +1139,30 @@ def define_pipeline(
               allow_prediction_mask=allow_prediction_mask,
           )
       )
-      # Sum up the statistic DataArrays over dimensions of the TimeChunks that
-      # we are reducing over, typically just init_time but can also be
-      # lead_time. This is done separately for each statistic, each variable,
-      # and each chunk offset along dimensions not being reduced over (e.g.
-      # typically lead_time is not reduced over).
-      # If reduce_dims=[], this should be an identity pass-through, because
-      # the keys include init_time and lead_time offsets, so there should only
-      # be one DataArray element per key.
-      | 'SumPerStatisticPerVariableAndPerUnreducedOffset'
-      >> beam.CombinePerKey(beam_utils.CombiningSum())
   )
+
+  if isinstance(aggregator, Mapping):
+    aggregators_for_check = aggregator.values()
+  else:
+    aggregators_for_check = [aggregator]
+  need_time_combine = any(agg.reduce_dims for agg in aggregators_for_check)
+  # When no dimension reduction is configured (reduce_dims is empty), neither
+  # init_time nor lead_time is collapsed, so the keys include both init_time and
+  # lead_time offsets, each key maps to a single DataArray, so we can skip
+  # CombinePerKey. Otherwise, Beam would force an unnecessary network
+  # shuffle and stage barrier, materializing all unreduced AggregationState
+  # chunks despite being a no-op.
+  if need_time_combine:
+    # Sum up the statistic DataArrays over dimensions of the TimeChunks that
+    # we are reducing over, typically just init_time but can also be
+    # lead_time. This is done separately for each statistic, each variable,
+    # and each chunk offset along dimensions not being reduced over (e.g.
+    # typically lead_time is not reduced over).
+    summed_stat_chunks = (
+        summed_stat_chunks
+        | 'SumPerStatisticPerVariableAndPerUnreducedOffset'
+        >> beam.CombinePerKey(beam_utils.CombiningSum())
+    )
 
   write_agg_state_as_zarr = _is_zarr_path(aggregation_state_out_path)
   if aggregation_state_out_path is not None and write_agg_state_as_zarr:

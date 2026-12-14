@@ -364,6 +364,86 @@ class BeamPipelineTest(parameterized.TestCase):
     da = agg_ds['SquaredError#geopotential#sum_weighted_statistics']
     self.assertEqual(dict(zip(da.dims, da.encoding['chunks']))['latitude'], 2)
 
+  def test_define_pipeline_skips_combine_per_key_when_unreduced(self):
+    # 1. Empty reduce_dims skips CombinePerKey.
+    times_unreduced = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    agg_unreduced = aggregation.Aggregator(reduce_dims=[], bin_by=None)
+    agg_state_path = self.create_tempdir('agg_state_unreduced.zarr').full_path
+    with mock.patch.object(
+        beam, 'CombinePerKey', wraps=beam.CombinePerKey
+    ) as spy_combine:
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            times_unreduced,
+            prediction_loader,
+            target_loader,
+            all_metrics,
+            agg_unreduced,
+            aggregation_state_out_path=agg_state_path,
+        )
+      spy_combine.assert_not_called()
+
+    # 2. Sparse reduce_dims=['index'] with bin_by=None must still run
+    # CombinePerKey across multiple time chunks.
+    init_times = np.array(
+        ['2020-01-01T00', '2020-01-01T06'], dtype='datetime64[ns]'
+    )
+    lead_times = np.arange(0, 12, 6, dtype='timedelta64[h]').astype(
+        'timedelta64[ns]'
+    )
+    sparse_pred_loader, sparse_times, sparse_metrics = (
+        self._sparse_aggregation_setup(init_times, lead_times)
+    )
+    test_df = pd.DataFrame({
+        'stationName': ['A', 'A', 'A'],
+        'latitude': [0, 0, 0],
+        'longitude': [0, 0, 0],
+        'timeNominal': np.array(
+            ['2020-01-01T00', '2020-01-01T06', '2020-01-01T12'],
+            dtype='datetime64[ns]',
+        ),
+        '2m_temperature': [0.0, 1.0, 2.0],
+    })
+    sparse_path = self.create_tempdir(
+        'test_combine_sparse/year=2020/month=1'
+    ).full_path
+    test_df.to_parquet(f'{sparse_path}/2020-01.parquet')
+    sparse_target_loader = sparse_parquet.SparseObservationsFromParquet(
+        path=sparse_path.split('/year')[0],
+        variables=['2m_temperature'],
+        partitioned_by='month',
+        time_dim='timeNominal',
+        file_tolerance=np.timedelta64(0, 'h'),
+        coordinate_variables=['stationName', 'latitude', 'longitude'],
+    )
+    agg_sparse = aggregation.Aggregator(reduce_dims=['index'], bin_by=None)
+    metrics_path = self.create_tempfile('metrics_sparse_combine.nc').full_path
+    with mock.patch.object(
+        beam, 'CombinePerKey', wraps=beam.CombinePerKey
+    ) as spy_combine:
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            sparse_times,
+            sparse_pred_loader,
+            sparse_target_loader,
+            sparse_metrics,
+            agg_sparse,
+            out_path=metrics_path,
+        )
+      spy_combine.assert_called_once()
+
   def _sparse_aggregation_setup(self, init_times, lead_times):
     predictions = test_utils.mock_prediction_data(
         time_start='2020-01-01T00',
