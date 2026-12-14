@@ -285,6 +285,85 @@ class BeamPipelineTest(parameterized.TestCase):
           ),
       )
 
+  def test_zarr_chunks_time_override_raises(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    agg = aggregation.Aggregator(reduce_dims=['latitude', 'longitude'])
+
+    agg_state_path = self.create_tempdir('agg_state_rechunk.zarr').full_path
+    with self.assertRaisesRegex(ValueError, 'lead_time'):
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            times,
+            prediction_loader,
+            target_loader,
+            all_metrics,
+            agg,
+            aggregation_state_out_path=agg_state_path,
+            zarr_chunks={'lead_time': 2},
+        )
+
+    with self.assertRaisesRegex(ValueError, 'init_time'):
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            times,
+            prediction_loader,
+            target_loader,
+            all_metrics,
+            agg,
+            aggregation_state_out_path=agg_state_path,
+            zarr_chunks={'init_time': -1},
+        )
+
+  def test_spatial_only_zarr_chunks_use_worker_template(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    prediction_loader = xarray_loaders.PredictionsFromXarray(
+        path=self.predictions_path
+    )
+    target_loader = xarray_loaders.TargetsFromXarray(path=self.targets_path)
+    all_metrics = {'rmse': deterministic.RMSE()}
+    agg = aggregation.Aggregator(reduce_dims=['init_time'])
+
+    agg_state_path = self.create_tempdir('agg_state_spatial.zarr').full_path
+    with mock.patch.object(
+        beam_pipeline,
+        '_get_template_aggregation_state_dataset',
+        wraps=beam_pipeline._get_template_aggregation_state_dataset,
+    ) as spy_template:
+      with test_pipeline.TestPipeline() as root:
+        beam_pipeline.define_pipeline(
+            root,
+            times,
+            prediction_loader,
+            target_loader,
+            all_metrics,
+            agg,
+            aggregation_state_out_path=agg_state_path,
+            zarr_chunks={'latitude': 2},
+        )
+        # Template generation must be deferred to a Beam worker, not run
+        # eagerly during define_pipeline().
+        spy_template.assert_not_called()
+    agg_ds = xr.open_zarr(agg_state_path).compute()
+    da = agg_ds['SquaredError#geopotential#sum_weighted_statistics']
+    self.assertEqual(dict(zip(da.dims, da.encoding['chunks']))['latitude'], 2)
+
   def _sparse_aggregation_setup(self, init_times, lead_times):
     predictions = test_utils.mock_prediction_data(
         time_start='2020-01-01T00',
