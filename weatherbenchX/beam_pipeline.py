@@ -628,10 +628,16 @@ def _drop_non_template_coords(
   return key, chunk_ds
 
 
+# Cap AggregationState spatial chunks at ~0.25-deg global grid size
+# (721 x 1440 = 1,038,240 elements) to bound per-chunk Zarr write memory.
+_MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK = 1_040_000
+
+
 def _compute_storage_chunks(
     template: xr.Dataset,
     times: time_chunks.TimeChunks,
     zarr_chunks: Mapping[str, int] | None,
+    max_spatial_elements: int | None = None,
 ) -> dict[str, int]:
   """Computes Zarr storage chunk sizes for template dimensions.
 
@@ -641,12 +647,19 @@ def _compute_storage_chunks(
     storage_chunks: Physical chunk layout of the output Zarr store on disk.
       Starts with the chunk sizes from `times` for `init_time` and `lead_time`
       and the full dimension size for every other dimension, then applies any
-      overrides from `zarr_chunks`.
+      overrides from `zarr_chunks` (resolving `-1` to the full dimension size
+      for dimensions present in `template`).
 
   Args:
     template: Expanded template dataset whose dimensions determine chunk keys.
     times: TimeChunks defining the evaluation chunk sizes for time dimensions.
     zarr_chunks: Optional caller overrides for on-disk Zarr storage chunks.
+    max_spatial_elements: Optional cap on `latitude * longitude` chunk size.
+      When set, only `longitude` (if desired) needs to be specified in
+      `zarr_chunks`: if `latitude` is omitted from `zarr_chunks`,
+      `storage_chunks['latitude']` is automatically capped to keep
+      `latitude * longitude <= max_spatial_elements`. Specifying `latitude` in
+      `zarr_chunks` opts out of automatic capping.
 
   Returns:
     Dictionary mapping dimension names to on-disk Zarr chunk sizes.
@@ -655,13 +668,28 @@ def _compute_storage_chunks(
   storage_chunks = {}
   for dim, size in dim_sizes.items():
     if dim == 'init_time':
-      storage_chunks[dim] = times.init_time_chunk_size or -1
+      storage_chunks[dim] = times.init_time_chunk_size or size
     elif dim == 'lead_time':
-      storage_chunks[dim] = times.lead_time_chunk_size or -1
+      storage_chunks[dim] = times.lead_time_chunk_size or size
     else:
       storage_chunks[dim] = size
   if zarr_chunks:
-    storage_chunks.update(zarr_chunks)
+    for dim, chunk_size in zarr_chunks.items():
+      if chunk_size == -1 and dim in dim_sizes:
+        storage_chunks[dim] = dim_sizes[dim]
+      else:
+        storage_chunks[dim] = chunk_size
+  if (
+      max_spatial_elements is not None
+      and 'latitude' in dim_sizes
+      and 'longitude' in dim_sizes
+      and (zarr_chunks is None or 'latitude' not in zarr_chunks)
+  ):
+    lon_chunk = storage_chunks['longitude']
+    if dim_sizes['latitude'] * lon_chunk > max_spatial_elements:
+      storage_chunks['latitude'] = max(
+          1, max_spatial_elements // max(1, lon_chunk)
+      )
   return storage_chunks
 
 
@@ -745,6 +773,7 @@ def _build_worker_template(
     attrs: Mapping[str, Any] | None,
     allow_prediction_mask: bool,
     require_lead_time_dim: bool = False,
+    max_spatial_elements: int | None = None,
 ) -> xr.Dataset:
   """Builds and chunks a Zarr template dataset on a Beam worker."""
   template = template_fn(
@@ -764,7 +793,12 @@ def _build_worker_template(
     )
   if attrs:
     template = template.assign_attrs(attrs)
-  storage_chunks = _compute_storage_chunks(template, times, zarr_chunks)
+  storage_chunks = _compute_storage_chunks(
+      template,
+      times,
+      zarr_chunks,
+      max_spatial_elements=max_spatial_elements,
+  )
   return _chunk_template_for_zarr(template, storage_chunks)
 
 
@@ -773,6 +807,7 @@ class _WriteChunksToZarrBase(beam.PTransform, abc.ABC):
 
   _label_prefix: str
   _require_lead_time_dim: bool = False
+  _max_spatial_elements: int | None = None
 
   def __init__(
       self,
@@ -875,6 +910,7 @@ class _WriteChunksToZarrBase(beam.PTransform, abc.ABC):
               attrs=self.attrs,
               allow_prediction_mask=self.allow_prediction_mask,
               require_lead_time_dim=self._require_lead_time_dim,
+              max_spatial_elements=self._max_spatial_elements,
           )
       )
       template_singleton = beam.pvalue.AsSingleton(template_pcoll)
@@ -984,6 +1020,7 @@ class WriteAggregationStateChunksToZarr(_WriteChunksToZarrBase):
   """Writes chunked AggregationState to a Zarr store using xarray-beam."""
 
   _label_prefix = 'AggregationState'
+  _max_spatial_elements = _MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK
 
   def _get_template_fn(self) -> Callable[..., xr.Dataset]:
     return _get_template_aggregation_state_dataset

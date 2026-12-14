@@ -35,6 +35,7 @@ from weatherbenchX.data_loaders import xarray_loaders
 from weatherbenchX.metrics import base as metrics_base
 from weatherbenchX.metrics import deterministic
 import xarray as xr
+import xarray_beam as xbeam
 
 
 def _check_combine_result(elements, lead_time_a, lead_time_b):
@@ -443,6 +444,56 @@ class BeamPipelineTest(parameterized.TestCase):
             out_path=metrics_path,
         )
       spy_combine.assert_called_once()
+
+  def test_compute_storage_chunks_caps_fine_grid_latitude(self):
+    times = time_chunks.TimeChunks(
+        self.predictions.time.values,
+        self.predictions.prediction_timedelta.values,
+        init_time_chunk_size=1,
+        lead_time_chunk_size=1,
+    )
+    fine_template = xbeam.make_template(
+        xr.Dataset(
+            {
+                'var': (
+                    ('init_time', 'lead_time', 'latitude', 'longitude'),
+                    np.zeros((2, 2, 1801, 3600), dtype=np.float32),
+                )
+            },
+            coords={
+                'init_time': self.predictions.time.values,
+                'lead_time': self.predictions.prediction_timedelta.values,
+                'latitude': np.linspace(-90, 90, 1801),
+                'longitude': np.linspace(0, 359.9, 3600),
+            },
+        )
+    )
+    max_elements = beam_pipeline._MAX_AGG_STATE_SPATIAL_ELEMENTS_PER_CHUNK
+    storage_chunks = beam_pipeline._compute_storage_chunks(
+        fine_template, times, zarr_chunks=None,
+        max_spatial_elements=max_elements,
+    )
+    self.assertEqual(storage_chunks['latitude'], 1_040_000 // 3600)
+    self.assertEqual(storage_chunks['longitude'], 3600)
+
+    # Also verify capping accounts for zarr_chunks['longitude'] when set.
+    storage_chunks_lon_chunked = beam_pipeline._compute_storage_chunks(
+        fine_template,
+        times,
+        zarr_chunks={'longitude': 400},
+        max_spatial_elements=max_elements,
+    )
+    self.assertEqual(storage_chunks_lon_chunked['latitude'], 1801)
+
+    # And verify -1 in zarr_chunks resolves to full dim size before capping.
+    storage_chunks_lon_full = beam_pipeline._compute_storage_chunks(
+        fine_template,
+        times,
+        zarr_chunks={'longitude': -1},
+        max_spatial_elements=max_elements,
+    )
+    self.assertEqual(storage_chunks_lon_full['longitude'], 3600)
+    self.assertEqual(storage_chunks_lon_full['latitude'], 1_040_000 // 3600)
 
   def _sparse_aggregation_setup(self, init_times, lead_times):
     predictions = test_utils.mock_prediction_data(
