@@ -1376,6 +1376,164 @@ class ArgmaxOneHot(InputTransform):
     return one_hot.where(valid, np.float32(np.nan))
 
 
+_J2000_EPOCH_DT64 = np.datetime64('2000-01-01T12:00:00', 'ns')
+_JULIAN_YEAR_LENGTH_IN_DAYS = 365.25
+_SECONDS_PER_DAY = 86400.0
+_REFERENCE_TSI_W_M2 = 1361.0
+
+
+def compute_tisr(
+    valid_time: xr.DataArray,
+    latitude: xr.DataArray,
+    longitude: xr.DataArray,
+    tsi_w_m2: float = _REFERENCE_TSI_W_M2,
+) -> xr.DataArray:
+  """Computes instantaneous TOA incident solar radiation (TISR) in W/m^2.
+
+  Uses standard astronomical orbital geometry (matching ERA5/GraphCast solar
+  radiation formulas) as a purely deterministic function of `(valid_time,
+  latitude, longitude)`.
+
+  Args:
+    valid_time: DataArray of UTC timestamps (`datetime64`).
+    latitude: DataArray of latitudes in degrees (`[-90, 90]`).
+    longitude: DataArray of longitudes in degrees (`[-180, 180]` or `[0, 360)`).
+    tsi_w_m2: Total Solar Irradiance in W/m^2. Default: 1361.0.
+
+  Returns:
+    DataArray of instantaneous TOA incident solar radiation in W/m^2, broadcast
+    over the dimensions of `valid_time`, `latitude`, and `longitude`.
+  """
+  j2000_days = (
+      valid_time.astype('datetime64[ns]') - _J2000_EPOCH_DT64
+  ) / np.timedelta64(1, 'D')
+  theta = j2000_days / _JULIAN_YEAR_LENGTH_IN_DAYS
+  rotational_phase = j2000_days % 1.0
+
+  rel = 1.7535 + 6.283076 * theta
+  rem = 6.240041 + 6.283020 * theta
+  rlls = 4.8951 + 6.283076 * theta
+
+  sin_rel = xu.sin(rel)
+  cos_rel = xu.cos(rel)
+  sin_two_rel = xu.sin(2.0 * rel)
+  cos_two_rel = xu.cos(2.0 * rel)
+  sin_two_rlls = xu.sin(2.0 * rlls)
+  cos_two_rlls = xu.cos(2.0 * rlls)
+  sin_four_rlls = xu.sin(4.0 * rlls)
+  sin_rem = xu.sin(rem)
+  sin_two_rem = xu.sin(2.0 * rem)
+
+  # Ecliptic longitude of the Sun.
+  rllls = (
+      4.8952
+      + 6.283320 * theta
+      - 0.0075 * sin_rel
+      - 0.0326 * cos_rel
+      - 0.0003 * sin_two_rel
+      + 0.0002 * cos_two_rel
+  )
+  # Obliquity of the ecliptic (~23.4393 deg).
+  repsm = 0.409093
+  sin_declination = np.sin(repsm) * xu.sin(rllls)
+  cos_declination = xu.sqrt(1.0 - sin_declination**2)
+
+  eq_of_time_seconds = (
+      591.8 * sin_two_rlls
+      - 459.4 * sin_rem
+      + 39.5 * sin_rem * cos_two_rlls
+      - 12.7 * sin_four_rlls
+      - 4.8 * sin_two_rem
+  )
+  solar_distance_au = 1.0001 - 0.0163 * sin_rel + 0.0037 * cos_rel
+
+  lat_rad = np.deg2rad(latitude)
+  lon_rad = np.deg2rad(longitude)
+  solar_time = rotational_phase + eq_of_time_seconds / _SECONDS_PER_DAY
+  hour_angle = 2.0 * np.pi * solar_time + lon_rad
+  sin_altitude = (
+      xu.cos(lat_rad) * cos_declination * xu.cos(hour_angle)
+      + xu.sin(lat_rad) * sin_declination
+  )
+  solar_factor = (1.0 / solar_distance_au) ** 2
+  return tsi_w_m2 * solar_factor * xu.maximum(sin_altitude, 0.0)
+
+
+class TISRMask(InputTransform):
+  """Masks out points where TOA incident solar radiation (TISR) <= threshold.
+
+  Because TISR is a deterministic astronomical function of `(valid_time,
+  latitude, longitude)` independent of the forecast and observation, masking
+  by `TISR > threshold_w_m2` preserves propriety of proper scoring rules (e.g.,
+  CRPS, MSE) when evaluating solar radiation variables such as SSRD.
+
+  Sets masked-out values to `NaN` and attaches a boolean `'mask'` coordinate
+  (intersected with any existing `'mask'` coordinate) so it integrates cleanly
+  with `Aggregator(masked=True)` (and `Aggregator(skipna=True)`).
+  """
+
+  def __init__(
+      self,
+      which: str = 'both',
+      threshold_w_m2: float = 20.0,
+      lat_coord: str = 'latitude',
+      lon_coord: str = 'longitude',
+      tsi_w_m2: float = _REFERENCE_TSI_W_M2,
+  ):
+    """Init.
+
+    Args:
+      which: Which input to apply the wrapper to. Must be one of 'predictions',
+        'targets', or 'both'. Default: 'both'.
+      threshold_w_m2: Minimum TISR in W/m^2 required for a point to be unmasked.
+        Default: 20.0.
+      lat_coord: Name of the latitude coordinate. Default: 'latitude'.
+      lon_coord: Name of the longitude coordinate. Default: 'longitude'.
+      tsi_w_m2: Total Solar Irradiance constant in W/m^2. Default: 1361.0.
+    """
+    super().__init__(which)
+    self._threshold_w_m2 = threshold_w_m2
+    self._lat_coord = lat_coord
+    self._lon_coord = lon_coord
+    self._tsi_w_m2 = tsi_w_m2
+
+  @property
+  def unique_name_suffix(self) -> str:
+    return f'tisr_gt_{self._threshold_w_m2}'
+
+  def transform_fn(self, da: xr.DataArray) -> xr.DataArray:
+    if 'valid_time' in da.coords:
+      valid_time = da.coords['valid_time']
+    elif 'init_time' in da.coords and 'lead_time' in da.coords:
+      valid_time = da.coords['init_time'] + da.coords['lead_time']
+    elif 'time' in da.coords:
+      valid_time = da.coords['time']
+    else:
+      raise ValueError(
+          'Input DataArray must have valid_time, (init_time, lead_time), or '
+          f'time coordinates to compute TISR; got coords {list(da.coords)}.'
+      )
+
+    if self._lat_coord not in da.coords or self._lon_coord not in da.coords:
+      raise ValueError(
+          f'Input DataArray must have {self._lat_coord!r} and '
+          f'{self._lon_coord!r} coordinates to compute TISR; got coords '
+          f'{list(da.coords)}.'
+      )
+
+    tisr = compute_tisr(
+        valid_time=valid_time,
+        latitude=da.coords[self._lat_coord],
+        longitude=da.coords[self._lon_coord],
+        tsi_w_m2=self._tsi_w_m2,
+    )
+    mask = tisr > self._threshold_w_m2
+    if 'mask' in da.coords:
+      mask = mask & da.coords['mask']
+    nan_val = da.dtype.type(np.nan) if da.dtype.kind == 'f' else np.nan
+    return da.where(mask, nan_val).assign_coords(mask=mask)
+
+
 class WrappedStatistic(base.Statistic):
   """Wraps a statistic with an input transform.
 

@@ -907,5 +907,67 @@ class BinProbabilitiesTransformsTest(parameterized.TestCase):
     self.assertTrue(np.isnan(out.isel(x=3).values).all())
 
 
+class TISRMaskTest(parameterized.TestCase):
+
+  def test_daytime_vs_nighttime_conus(self):
+    # At summer solstice (2023-06-21) in central CONUS (40N, 270E = 90W):
+    # 18:00 UTC is local solar noon (high TISR >> 20 W/m^2);
+    # 06:00 UTC is local midnight (TISR = 0 W/m^2).
+    init_time = np.array(['2023-06-21T00:00:00'], dtype='datetime64[ns]')
+    lead_time = np.array([6, 18], dtype='timedelta64[h]')
+    da = xr.DataArray(
+        np.ones((1, 2, 2), dtype=np.float32) * 100.0,
+        dims=('init_time', 'lead_time', 'hrrr'),
+        coords={
+            'init_time': init_time,
+            'lead_time': lead_time,
+            'latitude': ('hrrr', [40.0, 35.0]),
+            'longitude': ('hrrr', [270.0, 265.0]),
+        },
+    )
+    tisr = wrappers.compute_tisr(
+        valid_time=da.coords['init_time'] + da.coords['lead_time'],
+        latitude=da.coords['latitude'],
+        longitude=da.coords['longitude'],
+    )
+    np.testing.assert_allclose(tisr.isel(init_time=0, lead_time=0).values, 0.0)
+    self.assertTrue(np.all(tisr.isel(init_time=0, lead_time=1).values > 1000.0))
+
+    transform = wrappers.TISRMask(which='both', threshold_w_m2=20.0)
+    masked = transform.transform_fn(da)
+    self.assertIn('mask', masked.coords)
+    self.assertFalse(
+        bool(masked.coords['mask'].isel(init_time=0, lead_time=0).any())
+    )
+    self.assertTrue(
+        bool(masked.coords['mask'].isel(init_time=0, lead_time=1).all())
+    )
+    self.assertTrue(
+        np.all(np.isnan(masked.isel(init_time=0, lead_time=0).values))
+    )
+    np.testing.assert_allclose(
+        masked.isel(init_time=0, lead_time=1).values, 100.0
+    )
+
+  def test_intersects_existing_mask(self):
+    valid_time = np.array(['2023-06-21T18:00:00'], dtype='datetime64[ns]')
+    da = xr.DataArray(
+        np.array([[100.0, 200.0]], dtype=np.float32),
+        dims=('valid_time', 'hrrr'),
+        coords={
+            'valid_time': valid_time,
+            'latitude': ('hrrr', [40.0, 40.0]),
+            'longitude': ('hrrr', [270.0, 270.0]),
+            'mask': ('hrrr', [True, False]),
+        },
+    )
+    masked = wrappers.TISRMask(which='both', threshold_w_m2=20.0).transform_fn(
+        da
+    )
+    np.testing.assert_array_equal(masked.coords['mask'].values, [[True, False]])
+    self.assertEqual(masked.values[0, 0], 100.0)
+    self.assertTrue(np.isnan(masked.values[0, 1]))
+
+
 if __name__ == '__main__':
   absltest.main()
