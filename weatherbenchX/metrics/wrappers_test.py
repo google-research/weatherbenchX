@@ -907,5 +907,160 @@ class BinProbabilitiesTransformsTest(parameterized.TestCase):
     self.assertTrue(np.isnan(out.isel(x=3).values).all())
 
 
+class ProbabilityMatchedMeanTest(parameterized.TestCase):
+
+  def test_identical_members_returns_member_field(self):
+    field = np.array([25.0, 0.0, 45.0, 10.0], dtype=np.float32)
+    da = xr.DataArray(
+        np.stack([field, field, field], axis=0),
+        dims=('sample', 'station'),
+    )
+    pmm = wrappers.ProbabilityMatchedMean(
+        which='predictions', ensemble_dim='sample', spatial_dims=('station',)
+    )
+    out = pmm.transform_fn(da)
+    self.assertEqual(out.dims, ('station',))
+    np.testing.assert_allclose(out.values, field)
+
+  def test_shifted_storm_preserves_peak_intensity(self):
+    # Two members with identical intensity distributions [0, 0, 10, 40] placed
+    # at different locations; ensemble mean smears peak to 20, PMM restores 40.
+    da = xr.DataArray(
+        np.array(
+            [
+                [0.0, 0.0, 10.0, 40.0],
+                [40.0, 10.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        ),
+        dims=('sample', 'station'),
+    )
+    pmm = wrappers.ProbabilityMatchedMean(
+        which='predictions', ensemble_dim='sample', spatial_dims=('station',)
+    )
+    out = pmm.transform_fn(da)
+    np.testing.assert_allclose(np.sort(out.values), [0.0, 0.0, 10.0, 40.0])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='odd_ensemble_3',
+          data=[
+              [10.0, 1.0, 5.0],
+              [20.0, 2.0, 6.0],
+              [30.0, 3.0, 9.0],
+          ],
+          # Sorted pool: [1, 2, 3 | 5, 6, 9 | 10, 20, 30] -> centers [2, 6, 20]
+          # Mean ranks: [20, 2, 6.67] -> [20.0, 2.0, 6.0]
+          expected=[20.0, 2.0, 6.0],
+      ),
+      dict(
+          testcase_name='even_ensemble_4',
+          data=[
+              [12.0, 1.0, 7.0],
+              [16.0, 2.0, 8.0],
+              [24.0, 3.0, 10.0],
+              [30.0, 4.0, 11.0],
+          ],
+          # Sorted pool: [1,2,3,4 | 7,8,10,11 | 12,16,24,30] -> [2.5, 9.0, 20.0]
+          # Mean ranks: [20.5, 2.5, 9.0] -> [20.0, 2.5, 9.0]
+          expected=[20.0, 2.5, 9.0],
+      ),
+  )
+  def test_exact_values_odd_and_even_ensembles(
+      self, data: list[list[float]], expected: list[float]
+  ):
+    da = xr.DataArray(np.array(data, dtype=np.float32), dims=('sample', 'x'))
+    out = wrappers.ProbabilityMatchedMean(
+        which='predictions', ensemble_dim='sample', spatial_dims=('x',)
+    ).transform_fn(da)
+    np.testing.assert_allclose(out.values, expected)
+
+  def test_2d_spatial_grid_with_leading_dims(self):
+    rng = np.random.default_rng(0)
+    data = rng.uniform(0.0, 50.0, size=(2, 3, 4, 5)).astype(np.float32)
+    lat_2d, lon_2d = np.meshgrid(
+        np.linspace(30.0, 45.0, 4),
+        np.linspace(260.0, 280.0, 5),
+        indexing='ij',
+    )
+    # Test curvilinear grid where 2D lat/lon coords share names with dims.
+    da = xr.DataArray(
+        data,
+        dims=('lead_time', 'number', 'latitude', 'longitude'),
+        coords={
+            'latitude': (('latitude', 'longitude'), lat_2d),
+            'longitude': (('latitude', 'longitude'), lon_2d),
+        },
+    )
+    pmm = wrappers.ProbabilityMatchedMean(
+        which='predictions',
+        ensemble_dim='number',
+        spatial_dims=('latitude', 'longitude'),
+    )
+    out = pmm.transform_fn(da)
+    self.assertEqual(out.dims, ('lead_time', 'latitude', 'longitude'))
+    self.assertEqual(out.dtype, np.float32)
+    for t in range(da.sizes['lead_time']):
+      np.testing.assert_allclose(
+          out.isel(lead_time=t).values,
+          pmm.transform_fn(da.isel(lead_time=t)).values,
+      )
+    np.testing.assert_allclose(out.coords['latitude'].values, lat_2d)
+    np.testing.assert_allclose(out.coords['longitude'].values, lon_2d)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='skipna_false',
+          data=[[1.0, np.nan, 3.0, 4.0], [2.0, 5.0, 6.0, 8.0]],
+          skipna=False,
+          expected=[1.5, np.nan, 3.5, 7.0],
+      ),
+      dict(
+          testcase_name='skipna_true_partial_nan',
+          data=[[1.0, np.nan, 3.0, 4.0], [2.0, 5.0, 6.0, 8.0]],
+          skipna=True,
+          expected=[1.375, 4.875, 3.125, 7.25],
+      ),
+      dict(
+          testcase_name='skipna_true_all_nan_member',
+          data=[[0.0, 10.0], [np.nan, np.nan]],
+          skipna=True,
+          expected=[0.0, 10.0],
+      ),
+  )
+  def test_nan_handling(
+      self, data: list[list[float]], skipna: bool, expected: list[float]
+  ):
+    da = xr.DataArray(
+        np.array(data, dtype=np.float32), dims=('sample', 'station')
+    )
+    pmm = wrappers.ProbabilityMatchedMean(
+        which='predictions',
+        ensemble_dim='sample',
+        spatial_dims=('station',),
+        skipna=skipna,
+    )
+    out = pmm.transform_fn(da)
+    np.testing.assert_allclose(out.values, expected, equal_nan=True)
+
+  def test_integer_and_empty_ensemble_inputs(self):
+    int_da = xr.DataArray(
+        np.array([[0, 1], [1, 2]], dtype=np.int32), dims=('sample', 'x')
+    )
+    pmm = wrappers.ProbabilityMatchedMean(
+        which='predictions', ensemble_dim='sample', spatial_dims=('x',)
+    )
+    int_out = pmm.transform_fn(int_da)
+    self.assertEqual(int_out.dtype, np.float64)
+    np.testing.assert_allclose(int_out.values, [0.5, 1.5])
+
+    empty_da = xr.DataArray(
+        np.empty((0, 4), dtype=np.float32), dims=('sample', 'x')
+    )
+    empty_out = pmm.transform_fn(empty_da)
+    self.assertEqual(empty_out.shape, (4,))
+    self.assertTrue(np.all(np.isnan(empty_out.values)))
+
+
 if __name__ == '__main__':
   absltest.main()

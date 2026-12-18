@@ -1376,6 +1376,166 @@ class ArgmaxOneHot(InputTransform):
     return one_hot.where(valid, np.float32(np.nan))
 
 
+def _pmm_1d(arr: np.ndarray, skipna: bool) -> np.ndarray:
+  """Computes Ebert (2001) Probability-Matched Mean on a 2D array.
+
+  The Probability-Matched Mean (PMM) combines the spatial location skill of the
+  ensemble mean with the sharp intensity distribution of individual ensemble
+  members in four steps:
+
+  1. Compute the ensemble mean and valid-point mask across the `n_ensemble`
+     members at every spatial point to obtain the spatial ranking pattern.
+  2. Pool and sort all valid intensity values across every member and valid
+     spatial point to build the empirical ensemble intensity distribution.
+  3. Subsample the sorted pool down to `n_valid` target intensities by taking
+     the center value of each consecutive block of `n_ensemble` sorted values
+     (or the midpoint of the two center values when `n_ensemble` is even;
+     whenever `skipna=True` drops any NaN — including an all-NaN member — fall
+     back to evaluating `n_valid` midpoint quantiles of the sorted pool with
+     `method='hazen'`).
+  4. Rank-match onto the ensemble mean's spatial pattern by sorting
+     `ens_mean_valid` and assigning the `k`-th smallest target intensity to the
+     spatial point with the `k`-th smallest ensemble mean, leaving invalid
+     points as NaN.
+
+  Args:
+    arr: 2D array of shape `(n_ensemble, n_spatial)`.
+    skipna: If True, ignore NaN members when computing the ensemble mean and
+      pooled distribution; otherwise any grid point with a NaN member is treated
+      as invalid (NaN in the output).
+
+  Returns:
+    1D array of shape `(n_spatial,)` with the same dtype as `arr`.
+  """
+  n_ensemble, n_spatial = arr.shape
+  if n_ensemble == 0 or n_spatial == 0:
+    return np.full(n_spatial, np.nan, dtype=arr.dtype)
+
+  # Step 1: Compute the ensemble mean and valid-point mask.
+  if skipna:
+    valid = np.any(~np.isnan(arr), axis=0)
+    n_valid = int(np.sum(valid))
+    if n_valid == 0:
+      return np.full(n_spatial, np.nan, dtype=arr.dtype)
+    valid_arr = arr[:, valid]
+    ens_mean_valid = np.nanmean(valid_arr, axis=0)
+    # Step 2: Pool and sort all non-NaN values across members and valid points.
+    pooled = np.sort(valid_arr[~np.isnan(valid_arr)])
+  else:
+    ens_mean = np.mean(arr, axis=0)
+    valid = ~np.isnan(ens_mean)
+    n_valid = int(np.sum(valid))
+    if n_valid == 0:
+      return np.full(n_spatial, np.nan, dtype=arr.dtype)
+    ens_mean_valid = ens_mean[valid]
+    # Step 2: Pool and sort all values across members and valid points.
+    pooled = np.sort(arr[:, valid].ravel())
+
+  # Step 3: Subsample the sorted pool to `n_valid` target intensities.
+  if pooled.size == n_ensemble * n_valid:
+    if n_ensemble % 2 == 1:
+      pmm_vals = pooled[n_ensemble // 2 :: n_ensemble]
+    else:
+      half = arr.dtype.type(0.5)
+      pmm_vals = half * (
+          pooled[n_ensemble // 2 - 1 :: n_ensemble]
+          + pooled[n_ensemble // 2 :: n_ensemble]
+      )
+  else:
+    quantiles = (np.arange(n_valid) + 0.5) / n_valid
+    pmm_vals = np.quantile(pooled, quantiles, method='hazen')
+
+  # Step 4: Rank-match target intensities onto the ensemble mean's spatial order.
+  order = np.argsort(ens_mean_valid, kind='mergesort')
+  out_valid = np.empty(n_valid, dtype=arr.dtype)
+  out_valid[order] = pmm_vals.astype(arr.dtype, copy=False)
+  out = np.full(n_spatial, np.nan, dtype=arr.dtype)
+  out[valid] = out_valid
+  return out
+
+
+def _pmm_nd(arr: np.ndarray, skipna: bool) -> np.ndarray:
+  """Computes PMM on an `(ensemble, *spatial)` array."""
+  n_ensemble = arr.shape[0]
+  spatial_shape = arr.shape[1:]
+  if n_ensemble == 0:
+    return np.full(spatial_shape, np.nan, dtype=arr.dtype)
+  flat = arr.reshape(n_ensemble, -1)
+  return _pmm_1d(flat, skipna=skipna).reshape(spatial_shape)
+
+
+class ProbabilityMatchedMean(InputTransform):
+  """Computes the Ebert (2001) Probability-Matched Mean (PMM) of an ensemble.
+
+  Preserves the spatial ranking (pattern) of the ensemble mean while remapping
+  its values to match the marginal intensity distribution pooled across all
+  ensemble members over `spatial_dims`. Only NaN values are excluded from
+  pooling; any attached `mask` coordinate is intentionally ignored so target
+  missingness does not alter the forecast transform.
+
+  Reference:
+    Ebert, E. E. (2001). Ability of a Poor Man's Ensemble to Predict the
+    Probability and Distribution of Precipitation. Monthly Weather Review,
+    129(10), 2461-2480.
+  """
+
+  def __init__(
+      self,
+      which: str,
+      ensemble_dim: str = 'number',
+      spatial_dims: Sequence[str] = ('latitude', 'longitude'),
+      skipna: bool = False,
+  ):
+    """Init.
+
+    Args:
+      which: Which input to apply the wrapper to. Must be one of 'predictions',
+        'targets', or 'both'.
+      ensemble_dim: Name of the ensemble dimension. Default: 'number'.
+      spatial_dims: Spatial dimension(s) over which to pool values and match
+        ranks (e.g., `('latitude', 'longitude')` or `('station',)`).
+      skipna: If True, ignore NaN ensemble members when computing the ensemble
+        mean and pooled distribution. If False (default), only grid points with
+        a NaN member become NaN and are excluded from pooling.
+    """
+    super().__init__(which)
+    if not spatial_dims:
+      raise ValueError('spatial_dims must be a non-empty sequence.')
+    self._ensemble_dim = ensemble_dim
+    self._spatial_dims = tuple(spatial_dims)
+    self._skipna = skipna
+
+  @property
+  def unique_name_suffix(self) -> str:
+    spatial_str = ','.join(self._spatial_dims)
+    return f'pmm_{self._ensemble_dim=}_spatial={spatial_str}_{self._skipna=}'
+
+  def transform_fn(self, da: xr.DataArray) -> xr.DataArray:
+    if self._ensemble_dim not in da.dims:
+      raise ValueError(
+          f'Ensemble dimension {self._ensemble_dim!r} not found in {da.dims}.'
+      )
+    missing_spatial = [d for d in self._spatial_dims if d not in da.dims]
+    if missing_spatial:
+      raise ValueError(
+          f'Spatial dimension(s) {missing_spatial} not found in {da.dims}.'
+      )
+
+    if np.issubdtype(da.dtype, np.integer) or da.dtype == np.bool_:
+      da = da.astype(np.float64)
+
+    return xr.apply_ufunc(
+        _pmm_nd,
+        da,
+        input_core_dims=[[self._ensemble_dim, *self._spatial_dims]],
+        output_core_dims=[list(self._spatial_dims)],
+        kwargs={'skipna': self._skipna},
+        vectorize=True,
+        dask='parallelized',
+        output_dtypes=[da.dtype],
+    )
+
+
 class WrappedStatistic(base.Statistic):
   """Wraps a statistic with an input transform.
 
