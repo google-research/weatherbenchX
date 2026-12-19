@@ -330,6 +330,30 @@ class BinningTest(parameterized.TestCase):
         ).values.all()
     )
 
+  @parameterized.named_parameters(
+      ('ordinary', (10, 25), [12, 22, 24, 25, 28, 32], [10, 20]),
+      ('wraparound', (346, 2), [350, 359, 1, 2, 3, 10], [346, 356]),
+  )
+  def test_longitude_bins_stop_at_range_endpoint(
+      self, lon_range, longitudes, expected_bins
+  ):
+    statistic = xr.DataArray(
+        np.ones(len(longitudes)),
+        dims=['longitude'],
+        coords={'longitude': longitudes},
+    )
+
+    mask = binning.LongitudeBins(10, lon_range).create_bin_mask(statistic)
+
+    np.testing.assert_array_equal(mask.longitude_bins, expected_bins)
+    np.testing.assert_array_equal(
+        mask,
+        [
+            [True, False, False, False, False, False],
+            [False, True, True, True, False, False],
+        ],
+    )
+
   def test_by_time_unit_sets_with_datetime64(self):
     statistic_values = test_utils.mock_prediction_data(
         time_start='2020-01-01T00',

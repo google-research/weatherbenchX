@@ -256,17 +256,16 @@ class LongitudeBins(Binning):
 
     Args:
       degrees: Grid spacing in degrees.
-      lon_range: Tuple of (min_lon, max_lon).
+      lon_range: Tuple of (min_lon, max_lon). The last band may be narrower
+        than degrees so it ends at max_lon.
       bin_dim_name: Name of binning dimension.
     """
     super().__init__(bin_dim_name)
-    self._degrees = degrees
     lon_end = lon_range[1]
     if lon_range[0] >= lon_range[1]:
       lon_end += 360
-    self._lon_bins = np.arange(
-        lon_range[0], lon_end + self._degrees, self._degrees
-    )
+    starts = np.arange(lon_range[0], lon_end, degrees)
+    self._lon_bins = np.append(starts[starts < lon_end], lon_end)
 
   def create_bin_mask(
       self,
@@ -274,8 +273,7 @@ class LongitudeBins(Binning):
   ) -> xr.DataArray:
     """Creates a bin mask for a statistic."""
     masks = []
-    for lon_start in self._lon_bins[:-1]:
-      lon_end = lon_start + self._degrees
+    for lon_start, lon_end in zip(self._lon_bins[:-1], self._lon_bins[1:]):
       mask = _create_lon_mask(
           statistic.longitude,
           (lon_start, lon_end),  # pyrefly: ignore[bad-argument-type]
