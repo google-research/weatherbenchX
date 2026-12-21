@@ -89,6 +89,21 @@ class RelativeIntensity(base.PerVariableStatistic):
     return result
 
 
+def _forecast_error(
+    predictions: xr.DataArray, targets: xr.DataArray
+) -> xr.DataArray:
+  """Subtract without wrapping narrow integer inputs or their squares."""
+  # Float64 exactly represents all integers up to 32 bits. Cast before
+  # subtraction so negative errors survive unsigned input arithmetic.
+  if all(
+      dtype.kind in 'iu' and dtype.itemsize <= 4
+      for dtype in (predictions.dtype, targets.dtype)
+  ):
+    predictions = predictions.astype(np.float64)
+    targets = targets.astype(np.float64)
+  return predictions - targets
+
+
 class Error(base.PerVariableStatistic):
   """Error between predictions and targets."""
 
@@ -97,7 +112,7 @@ class Error(base.PerVariableStatistic):
       predictions: xr.DataArray,
       targets: xr.DataArray,
   ) -> xr.DataArray:
-    error = predictions - targets
+    error = _forecast_error(predictions, targets)
     return error
 
 
@@ -109,7 +124,7 @@ class AbsoluteError(base.PerVariableStatistic):
       predictions: xr.DataArray,
       targets: xr.DataArray,
   ) -> xr.DataArray:
-    error = predictions - targets
+    error = _forecast_error(predictions, targets)
     return abs(error)
 
 
@@ -121,7 +136,7 @@ class SquaredError(base.PerVariableStatistic):
       predictions: xr.DataArray,
       targets: xr.DataArray,
   ) -> xr.DataArray:
-    return (predictions - targets) ** 2
+    return _forecast_error(predictions, targets) ** 2
 
 
 class PredictionPassthrough(base.PerVariableStatistic):
@@ -220,7 +235,10 @@ class WindVectorSquaredError(base.Statistic):
               predictions_u, predictions_v, targets_u, targets_v
           )
       )
-      se = (predictions_u - targets_u) ** 2 + (predictions_v - targets_v) ** 2
+      se = (
+          _forecast_error(predictions_u, targets_u) ** 2
+          + _forecast_error(predictions_v, targets_v) ** 2
+      )
       out[vector] = se
     return out
 
@@ -289,7 +307,7 @@ class ErrorExceedance(base.PerVariableStatistic):
       predictions: xr.DataArray,
       targets: xr.DataArray,
   ) -> xr.DataArray:
-    abs_error = abs(predictions - targets)
+    abs_error = abs(_forecast_error(predictions, targets))
     if isinstance(self._thresholds, xr.Dataset):
       thresholds = self._thresholds[abs_error.name]
     else:

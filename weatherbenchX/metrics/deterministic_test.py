@@ -24,6 +24,40 @@ from weatherbenchX.metrics import wrappers
 import xarray as xr
 
 
+class IntegerErrorTest(absltest.TestCase):
+
+  def test_unsigned_forecast_below_target(self):
+    predictions = {'x': xr.DataArray(np.array([0], dtype=np.uint8), dims='time')}
+    targets = {'x': xr.DataArray(np.array([20], dtype=np.uint8), dims='time')}
+    metrics = {
+        'bias': deterministic.Bias(),
+        'mae': deterministic.MAE(),
+        'mse': deterministic.MSE(),
+        'exceeds': deterministic.ErrorExceedance([30]),
+    }
+    result = metrics_test_utils.compute_all_metrics(
+        metrics, predictions, targets, reduce_dims=['time']
+    )
+    self.assertEqual(result['bias.x'].item(), -20)
+    self.assertEqual(result['mae.x'].item(), 20)
+    self.assertEqual(result['mse.x'].item(), 400)
+    self.assertEqual(result['exceeds.x'].item(), 0)
+
+  def test_wind_component_squares_exceed_int16(self):
+    predictions = {
+        'u': xr.DataArray(np.array([200], dtype=np.int16), dims='time'),
+        'v': xr.DataArray(np.array([150], dtype=np.int16), dims='time'),
+    }
+    targets = {name: xr.zeros_like(x) for name, x in predictions.items()}
+    result = metrics_test_utils.compute_all_metrics(
+        {'rmse': deterministic.WindVectorRMSE('u', 'v', 'wind')},
+        predictions,
+        targets,
+        reduce_dims=['time'],
+    )
+    self.assertEqual(result['rmse.wind'].item(), 250)
+
+
 class RelativeIntensityTest(parameterized.TestCase):
 
   def test_regular(self):
