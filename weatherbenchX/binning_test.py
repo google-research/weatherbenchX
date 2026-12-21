@@ -260,6 +260,19 @@ class BinningTest(parameterized.TestCase):
     self.assertLen(statistic, mask.sum('index').sel(station_subset='global'))
 
   @parameterized.parameters(
+      (10, (10, 25), [10, 20]),
+      (30, (10, 25), [10]),
+      (7.5, (10, 25), [10, 17.5]),
+  )
+  def test_latitude_bins_respect_upper_limit(self, degrees, lat_range, starts):
+    data = xr.DataArray(
+        [100., 2., 2., 1.], coords={'latitude': [28, 25, 22, 12]}
+    )
+    mask = binning.LatitudeBins(degrees, lat_range).create_bin_mask(data)
+    np.testing.assert_array_equal(mask.latitude_bins, starts)
+    np.testing.assert_array_equal(mask.any('latitude_bins'), [0, 1, 1, 1])
+
+  @parameterized.parameters(
       (10, (-90, 90), 18),
       (30, (-90, 90), 6),
       (20, (0, 60), 3),
