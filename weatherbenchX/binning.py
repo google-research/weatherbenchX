@@ -214,14 +214,13 @@ class LatitudeBins(Binning):
 
     Args:
       degrees: Grid spacing in degrees.
-      lat_range: Tuple of (min_lat, max_lat).
+      lat_range: Inclusive latitude limits. The final band is shortened if
+        needed to end at max_lat.
       bin_dim_name: Name of binning dimension.
     """
     super().__init__(bin_dim_name)
-    self._degrees = degrees
-    self._lat_bins = np.arange(
-        lat_range[0], lat_range[1] + self._degrees, self._degrees
-    )
+    starts = np.arange(lat_range[0], lat_range[1], degrees)
+    self._lat_bins = np.append(starts[starts < lat_range[1]], lat_range[1])
 
   def create_bin_mask(
       self,
@@ -229,8 +228,7 @@ class LatitudeBins(Binning):
   ) -> xr.DataArray:
     """Creates a bin mask for a statistic."""
     masks = []
-    for lat_start in self._lat_bins[:-1]:
-      lat_end = lat_start + self._degrees
+    for lat_start, lat_end in zip(self._lat_bins[:-1], self._lat_bins[1:]):
       mask = _create_lat_mask(
           statistic.latitude,
           (lat_start, lat_end),  # pyrefly: ignore[bad-argument-type]
