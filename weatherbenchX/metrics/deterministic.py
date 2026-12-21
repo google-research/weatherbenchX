@@ -136,6 +136,12 @@ class PredictionPassthrough(base.PerVariableStatistic):
     """
     self._copy_nans_from_targets = copy_nans_from_targets
 
+  @property
+  def unique_name(self) -> str:
+    if self._copy_nans_from_targets:
+      return super().unique_name + '_copy_nans_from_targets'
+    return super().unique_name
+
   def _compute_per_variable(
       self,
       predictions: xr.DataArray,
@@ -159,6 +165,12 @@ class TargetPassthrough(base.PerVariableStatistic):
         the predictions.
     """
     self._copy_nans_from_predictions = copy_nans_from_predictions
+
+  @property
+  def unique_name(self) -> str:
+    if self._copy_nans_from_predictions:
+      return super().unique_name + '_copy_nans_from_predictions'
+    return super().unique_name
 
   def _compute_per_variable(
       self,

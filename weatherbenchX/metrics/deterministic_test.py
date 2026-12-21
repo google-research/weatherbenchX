@@ -220,6 +220,35 @@ class RelativeIntensityTest(parameterized.TestCase):
     self.assertEqual(result['metric.var'].coords['mask'].item(), 1)
 
 
+class PassthroughTest(parameterized.TestCase):
+
+  @parameterized.parameters(False, True)
+  def test_distinct_nan_policies(self, reverse):
+    predictions = {'x': xr.DataArray([1., 2., np.nan], dims='time')}
+    targets = {'x': xr.DataArray([3., np.nan, 4.], dims='time')}
+    metrics = {
+        'pred': deterministic.PredictionAverage(),
+        'paired_pred': deterministic.PredictionAverage(
+            copy_nans_from_targets=True
+        ),
+        'target': deterministic.TargetAverage(),
+        'paired_target': deterministic.TargetAverage(
+            copy_nans_from_predictions=True
+        ),
+    }
+    if reverse:
+      metrics = dict(reversed(list(metrics.items())))
+    statistics = metrics_base.compute_unique_statistics_for_all_metrics(
+        metrics, predictions, targets
+    )
+    aggregator = aggregation.Aggregator(reduce_dims=['time'], skipna=True)
+    result = aggregator.aggregate_statistics(statistics).metric_values(metrics)
+    self.assertEqual(result['pred.x'].item(), 1.5)
+    self.assertEqual(result['paired_pred.x'].item(), 1.)
+    self.assertEqual(result['target.x'].item(), 3.5)
+    self.assertEqual(result['paired_target.x'].item(), 3.)
+
+
 class WindVectorRMSETest(absltest.TestCase):
 
   def test_wind_vector_squared_error_intersects_differing_uv_masks(self):
