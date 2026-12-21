@@ -45,6 +45,20 @@ class WeightingTest(absltest.TestCase):
         regional_weights, weights.sel(latitude=slice(-30, 30))
     )
 
+  def test_cosine_weights_at_poles(self):
+    for dtype in (np.float32, np.int16, np.float64):
+      latitude = np.array([-90, 0, 90], dtype=dtype)
+      errors = xr.DataArray([1., 0., 1.], coords={'latitude': latitude})
+      for normalize in (False, True):
+        with self.subTest(dtype=dtype, normalize=normalize):
+          scheme = weighting.CosineLatitudeWeighting(return_normalized=normalize)
+          weights = scheme.weights(errors)
+          self.assertEqual(weights.dtype, np.deg2rad(latitude).dtype)
+          self.assertTrue((weights >= 0).all().item())
+          mse = errors.weighted(weights).mean().item()
+          self.assertGreaterEqual(mse, 0)
+          self.assertAlmostEqual(mse, 0, places=12)
+
   def test_cosine_latitude_weights(self):
     statistic_values = test_utils.mock_prediction_data(
         time_start='2020-01-01T00', time_stop='2020-01-03T00'

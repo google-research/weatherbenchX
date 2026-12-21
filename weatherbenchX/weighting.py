@@ -159,9 +159,15 @@ class CosineLatitudeWeighting(Weighting):
       return xr.DataArray(1)
 
     latitude = statistic[self.latitude_name].data
-    weights = np.cos(np.deg2rad(latitude))
+    # In float32, deg2rad(90) rounds above pi/2, giving a negative
+    # cosine. Compute in at least double precision, then restore the
+    # floating-point dtype that deg2rad would use for these coordinates.
+    output_dtype = np.result_type(latitude.dtype, np.float16)
+    compute_dtype = np.result_type(latitude.dtype, np.float64)
+    weights = np.cos(np.deg2rad(latitude.astype(compute_dtype, copy=False)))
     if self.return_normalized:
       weights /= np.mean(weights)
+    weights = weights.astype(output_dtype, copy=False)
     weights = statistic[self.latitude_name].copy(data=weights)
     return weights
 
