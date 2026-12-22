@@ -222,6 +222,26 @@ class RelativeIntensityTest(parameterized.TestCase):
 
 class WindVectorRMSETest(absltest.TestCase):
 
+  def test_same_vector_label_at_different_heights(self):
+    predictions = {
+        'u10': xr.DataArray([3.0], dims='time'),
+        'v10': xr.DataArray([4.0], dims='time'),
+        'u100': xr.DataArray([5.0], dims='time'),
+        'v100': xr.DataArray([12.0], dims='time'),
+    }
+    targets = {key: xr.zeros_like(data) for key, data in predictions.items()}
+    metrics = {
+        'low': deterministic.WindVectorRMSE('u10', 'v10', 'wind'),
+        'high': deterministic.WindVectorRMSE('u100', 'v100', 'wind'),
+    }
+    for order in (metrics, dict(reversed(list(metrics.items())))):
+      with self.subTest(order=list(order)):
+        result = metrics_test_utils.compute_all_metrics(
+            order, predictions, targets, reduce_dims=['time']
+        )
+        self.assertEqual(result['low.wind'].item(), 5.0)
+        self.assertEqual(result['high.wind'].item(), 13.0)
+
   def test_wind_vector_squared_error_intersects_differing_uv_masks(self):
     coords = {'index': [0, 1, 2]}
     pred_u = xr.DataArray([1.0, 2.0, 3.0], dims=('index',), coords=coords)
