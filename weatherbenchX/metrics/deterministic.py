@@ -201,7 +201,13 @@ class WindVectorSquaredError(base.Statistic):
 
   @property
   def unique_name(self) -> str:
-    suffix = '_'.join(self._vector_name)
+    # Include the source components even when output labels are shared.
+    # Length prefixes keep names containing underscores unambiguous.
+    suffix = '_'.join(
+        f'{len(name)}_{name}'
+        for triple in zip(self._u_name, self._v_name, self._vector_name)
+        for name in triple
+    )
     return 'WindVectorSquaredError_' + suffix
 
   def compute(
