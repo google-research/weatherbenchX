@@ -17,6 +17,7 @@ import itertools
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
+import pandas as pd
 from weatherbenchX import aggregation
 from weatherbenchX import test_utils
 from weatherbenchX import xarray_tree
@@ -1162,6 +1163,43 @@ class MetricsTest(parameterized.TestCase):
     results = xr.Dataset(statistic.compute(predictions_ds, targets_ds))
     expected = xr.Dataset({'var1': 1.0})
     xr.testing.assert_allclose(results, expected)
+
+  @parameterized.parameters(
+      (np.int16, np.int16, np.float32),
+      (np.int16, np.float64, np.float64),
+      (np.float32, np.float32, np.float32),
+  )
+  def test_wasserstein_distance_fractional(
+      self, pred_dtype, target_dtype, output_dtype
+  ):
+    # Against a point mass at 1, the distance is the mean distance to 1.
+    predictions = xr.Dataset(
+        {'rain': ('realization', np.array([1, 2, 2, 2], dtype=pred_dtype))}
+    )
+    targets = xr.Dataset(
+        {'rain': ('realization', np.array([1, 1, 1], dtype=target_dtype))}
+    )
+    statistic = probabilistic.WassersteinDistance(ensemble_dim='realization')
+
+    forward = statistic.compute(predictions, targets)['rain']
+    reverse = statistic.compute(targets, predictions)['rain']
+
+    self.assertEqual(forward.item(), 0.75)
+    xr.testing.assert_identical(forward, reverse)
+    self.assertEqual(forward.dtype, reverse.dtype)
+    self.assertEqual(forward.dtype, output_dtype)
+
+  @parameterized.parameters(([1, 1, 1], 0.75), ([1, None, 1], np.nan))
+  def test_wasserstein_distance_nullable(self, values, expected):
+    predictions = xr.Dataset(
+        {'rain': ('number', np.array([1, 2, 2, 2], dtype=np.float32))}
+    )
+    targets = xr.Dataset({'rain': ('number', pd.array(values, dtype='Int16'))})
+    statistic = probabilistic.WassersteinDistance()
+
+    for a, b in [(predictions, targets), (targets, predictions)]:
+      actual = statistic.compute(a, b)['rain']
+      np.testing.assert_equal(actual.item(), expected)
 
   def test_wasserstein_distance_missing_ensemble_dim(self):
     predictions_ds = xr.Dataset({'var1': ('realization', np.array([0.0, 1.0]))})

@@ -832,6 +832,15 @@ class WassersteinDistance(base.PerVariableStatistic):
 
     input_core_dims = [[self._ensemble_dim], [self._ensemble_dim]]
 
+    # Even integer ensembles can have a fractional distance. Choose a
+    # floating dtype symmetrically so swapping the ensembles preserves it.
+    try:
+      output_dtype = np.result_type(
+          predictions.dtype, targets.dtype, np.float32
+      )
+    except TypeError:
+      # NumPy cannot promote some pandas extension dtypes used in xarray.
+      output_dtype = np.float64
     return xr.apply_ufunc(
         scipy.stats.wasserstein_distance,
         predictions,
@@ -840,7 +849,7 @@ class WassersteinDistance(base.PerVariableStatistic):
         exclude_dims={self._ensemble_dim},  # allow different size ensembles
         vectorize=True,  # scipy.stats.wasserstein_distance is not vectorized
         dask='parallelized',
-        output_dtypes=[predictions.dtype],
+        output_dtypes=[output_dtype],
     )
 
 
