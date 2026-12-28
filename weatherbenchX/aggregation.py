@@ -380,6 +380,10 @@ class Aggregator:
 
   def aggregate_stat_var(self, stat: xr.DataArray) -> AggregationState | None:
     """Aggregate one statistic DataArray for one variable."""
+    # Boolean dot products use logical operations rather than numeric sums.
+    # Promote both the statistic and its weight mask to count valid points.
+    if stat.dtype.kind == 'b':
+      stat = stat.astype('float64')
     # Match `stat`'s numeric dtype for the fill value so `.where(mask, zero)`
     # does not upcast float32 arrays to float64 under NumPy 1.x promotion rules.
     zero = stat.dtype.type(0) if stat.dtype.kind in ('f', 'i', 'u', 'c') else 0
