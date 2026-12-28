@@ -148,9 +148,9 @@ class CropToBox(Interpolation):
       lon_max: Maximum longitude to crop to (exclusive).
     """
     if lat_min > lat_max:
-      raise ValueError('Invalid latitudes: {lat_min} and {lat_max}')
+      raise ValueError(f'Invalid latitudes: {lat_min} and {lat_max}')
     if lon_min > lon_max:
-      raise ValueError('Invalid longitudes: {lon_min} and {lon_max}')
+      raise ValueError(f'Invalid longitudes: {lon_min} and {lon_max}')
     self._lat_min = lat_min
     self._lat_max = lat_max
     self._lon_min = lon_min
