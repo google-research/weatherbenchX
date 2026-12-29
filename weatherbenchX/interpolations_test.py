@@ -212,11 +212,11 @@ class CropToBoxTest(absltest.TestCase):
     np.testing.assert_array_less(59.9, cropped_da.longitude.values)
 
   def test_crop_to_box_wrap_invalid_lon(self):
-    with self.assertRaisesRegex(ValueError, 'Invalid longitudes.*'):
+    with self.assertRaisesRegex(ValueError, r'Invalid longitudes: \d'):
       interpolations.CropToBox(lat_min=-90, lat_max=90, lon_min=300, lon_max=60)
 
   def test_crop_to_box_invalid_lat(self):
-    with self.assertRaisesRegex(ValueError, 'Invalid latitudes.*'):
+    with self.assertRaisesRegex(ValueError, r'Invalid latitudes: \d'):
       interpolations.CropToBox(lat_min=10, lat_max=-10, lon_min=0, lon_max=10)
 
 
