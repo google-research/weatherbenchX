@@ -477,6 +477,17 @@ class ContinuousToBinsTest(parameterized.TestCase):
     y = ctb.transform_fn(x)
     self.assertTrue(np.all(np.isnan(y)))
 
+  def test_narrow_bin_labels_stay_unique(self):
+    ctb = wrappers.ContinuousToBins(
+        which='both',
+        bin_values=[0, 0.0001, 0.001, 0.005, 0.01],
+        bin_dim='bin',
+    )
+    out = ctb.transform_fn(xr.DataArray([0.0005, 0.007], dims='time'))
+    labels = out.bin.values.tolist()
+    self.assertEqual(len(labels), len(set(labels)))
+    out.reindex(bin=[labels[0]])
+
 
 class IntersectPredictionAndTargetVariablesTest(parameterized.TestCase):
 
