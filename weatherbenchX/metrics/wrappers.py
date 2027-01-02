@@ -782,6 +782,11 @@ class ContinuousToBins(InputTransform):
         f'{left:.2f} < p <= {right:.2f}'
         for left, right in zip(left_edges, right_edges)
     ]
+    if len(set(bin_names)) != len(bin_names):
+      bin_names = [
+          f'{left:g} < p <= {right:g}'
+          for left, right in zip(left_edges, right_edges)
+      ]
     result = result.assign_coords({self._bin_dim: bin_names})
     result = result.assign_coords(
         {f'{self._bin_dim}_left': (self._bin_dim, left_edges)}
